@@ -49,9 +49,17 @@ def build():
     stamp = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(dist.rglob("*")) if p.is_file())).hexdigest()[:10]
     index = dist / "index.html"
     html = index.read_text(encoding="utf-8")
-    for name in ("style.css", "calc.js", "sheetpaste.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js"):
+    stamped = ("style.css", "calc.js", "sheetpaste.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js")
+    for name in stamped:
+        if f'"{name}"' not in html:
+            raise ValueError(f"index.html no longer loads {name}; update build_web_ojs.py")
         html = html.replace(f'"{name}"', f'"{name}?v={stamp}"')
     index.write_text(html, encoding="utf-8")
+
+    # The service worker saves exactly what index.html loads, so the page opens offline.
+    shell = ["./", "brand.svg"] + [f"{name}?v={stamp}" for name in stamped]
+    sw = dist / "sw.js"
+    sw.write_text(sw.read_text(encoding="utf-8").replace("'__VERSION__'", json.dumps(stamp)).replace("__SHELL__", json.dumps(shell)), encoding="utf-8")
     print(f"Built {dist} (version {stamp})")
 
 

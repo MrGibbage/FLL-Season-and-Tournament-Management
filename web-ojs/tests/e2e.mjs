@@ -4,7 +4,32 @@
 // ceremony tab, and signs in as a judge. Writes results.json and screenshots to <out dir>.
 import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
+
+/** A pass-through proxy the test can take down, so "offline" means the server really can't be reached. */
+async function proxy(target) {
+  const t = new URL(target), sockets = new Set();
+  let server;
+  const handler = (req, res) => {
+    const up = http.request({ host: t.hostname, port: t.port, path: req.url, method: req.method, headers: { ...req.headers, host: t.host } }, r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+    up.on('error', () => res.destroy());
+    req.pipe(up);
+  };
+  const listen = port => new Promise(resolve => {
+    server = http.createServer(handler);
+    server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+    server.listen(port, '127.0.0.1', () => resolve(server.address().port));
+  });
+  const port = await listen(0);
+  return {
+    url: `http://127.0.0.1:${port}`,
+    down: () => new Promise(resolve => { server.close(() => resolve()); sockets.forEach(s => s.destroy()); }),
+    up: () => listen(port),
+    close() { server.close(); sockets.forEach(s => s.destroy()); },
+  };
+}
+let net;
 
 const [exe, profile, base, out, adminPassword, ...files] = process.argv.slice(2);
 const child = spawn(exe, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--remote-debugging-pipe', '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -80,7 +105,7 @@ try {
   await ja.go(`${base}/#/t/${slug}/robot`);
   await ja.waitFor('!!document.querySelector("input[data-field=RG3]")', 'robot game tab');
   const [key, original] = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG3]');const o=el.value;el.value='77';el.dispatchEvent(new Event('change',{bubbles:true}));return [el.dataset.key,o];})()`);
-  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'save');
+  await ja.waitFor(`document.querySelector('#sync').textContent.startsWith('All changes saved')`, 'save');
   const saved = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.cells[${JSON.stringify(key)}])`);
   step('edited robot game', { key, original, saved });
   const bad = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG2]');el.value='999';el.dispatchEvent(new Event('change',{bubbles:true}));return el.classList.contains('invalid');})()`);
@@ -96,7 +121,7 @@ try {
   await ja.go(`${base}/#/t/${slug}/robot`);
   await ja.waitFor('!!document.querySelector("input[data-field=RG3]")', 'robot game tab');
   await ja.eval(`(()=>{const el=document.querySelector('[data-key="${key}"]');el.value=${JSON.stringify(original)};el.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
-  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'restore');
+  await ja.waitFor(`document.querySelector('#sync').textContent.startsWith('All changes saved')`, 'restore');
 
   await ja.go(`${base}/#/t/${slug}/ceremony`);
   await ja.waitFor('!!document.querySelector("[data-refresh]")', 'ceremony tab');
@@ -127,7 +152,7 @@ try {
   const across = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG1]');el.focus();el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));return document.activeElement.dataset.key;})()`);
   const gridPaste = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG1]');const dt=new DataTransfer();dt.setData('text/plain','11\\t12\\t13\\n21\\t22\\t23\\n');el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
     const rows=[...document.querySelectorAll('table.grid:not(#x) tbody tr')].filter(tr=>tr.querySelector('input[data-field=RG1]'));return rows.slice(0,2).map(tr=>[...tr.querySelectorAll('input[data-field^=RG]')].map(i=>i.value));})()`);
-  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'grid paste saved');
+  await ja.waitFor(`document.querySelector('#sync').textContent.startsWith('All changes saved')`, 'grid paste saved');
   step('keyboard and grid paste', { enterMovedTo: across, firstTwoRows: gridPaste });
   // Google Sheets panel: shuffled rows from both divisions, an extra column, an unknown team, an invalid score.
   const sheet = 'Team Name\\tTeam #\\tMatch 1\\tMatch 2\\tMatch 3\\tTable\\nBrick Titans\\t61800\\t300\\t310\\t320\\tB\\nBrick Commanders\\t35481\\t200\\t999\\t210\\tA\\nNobody\\t99999\\t1\\t2\\t3\\tC\\nBrick Mavericks\\t2916\\t\\t150.0\\t\\tA';
@@ -136,7 +161,7 @@ try {
   const preview = await ja.eval(`({summary:document.querySelector('#sheet-panel .notice').innerText,roles:[...document.querySelectorAll('select[data-map]')].map(s=>s.value),apply:document.querySelector('button[data-sheet=apply]').innerText})`);
   await ja.shot('sheet-preview');
   await ja.eval(`document.querySelector('button[data-sheet=apply]').click();true`);
-  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'sheet apply saved');
+  await ja.waitFor(`document.querySelector('#sync').textContent.startsWith('All changes saved')`, 'sheet apply saved');
   const after = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>({'61800':[1,2,3].map(i=>s.cells['61800|RG'+i]),'35481':[1,2,3].map(i=>s.cells['35481|RG'+i]),'2916':[1,2,3].map(i=>s.cells['2916|RG'+i])}))`);
   step('sheet paste', { preview, after });
 
@@ -154,6 +179,36 @@ try {
   await ja.go(`${base}/#/t/${slug}/teams`);
   await ja.waitFor('!!document.querySelector("input[data-rename]")', 'teams tab again');
   await ja.shot('teams-rename');
+
+  // Offline: a judge opens the tournament, loses the connection, reloads twice while offline
+  // (as a phone discarding the tab would), keeps scoring, then reconnects and the score reaches the server.
+  net = await proxy(base);
+  const { browserContextId: offlineContext } = await rpc('Target.createBrowserContext');
+  const off = await page(offlineContext);
+  await off.go(`${net.url}/#/t/${slug}/ip`);
+  await off.waitFor('!!document.querySelector("#pin")', 'offline judge sign-in');
+  await off.eval(`document.querySelector('#pin').value='222222';document.querySelector('#login').requestSubmit();true`);
+  await off.waitFor(`!!document.querySelector('input[data-field=IP1]') && document.querySelector('#sync').textContent.includes('ready offline')`, 'ready offline');
+  const readyText = await off.eval(`document.querySelector('#sync').textContent`);
+  await net.down();
+  await off.go(`${net.url}/#/t/${slug}/ip`);
+  await off.waitFor('!!document.querySelector("input[data-field=IP1]")', 'IP tab after offline reload');
+  const offKey = await off.eval(`document.querySelector('input[data-field=IP1]').dataset.key`);
+  const offValue = (await off.eval(`document.querySelector('input[data-field=IP1]').value`)) === '3' ? '2' : '3';
+  await off.eval(`(()=>{const el=document.querySelector('input[data-key="${offKey}"]');el.focus();el.value='${offValue}';el.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+  await off.waitFor(`document.querySelector('#sync').textContent.startsWith('Offline: 1 change')`, 'offline status');
+  const offlineStatus = await off.eval(`document.querySelector('#sync').textContent`);
+  await off.go(`${net.url}/#/t/${slug}/ip`);
+  await off.waitFor(`document.querySelector('input[data-key="${offKey}"]')?.value==='${offValue}'`, 'queued score kept after second offline reload');
+  await off.shot('offline');
+  await net.up();
+  await off.waitFor(`document.querySelector('#sync').textContent.startsWith('All changes saved')`, 'queued score sent after reconnecting', 30000);
+  const serverValue = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.cells[${JSON.stringify(offKey)}])`);
+  step('offline', { readyText, offlineStatus, key: offKey, entered: Number(offValue), serverValue });
+  // Signing out removes the saved copy of the tournament from the device.
+  await off.eval(`(()=>{window.confirm=()=>true;document.querySelector('#signout').click();return true;})()`);
+  await off.waitFor('!!document.querySelector("#pin")', 'signed out');
+  step('offline sign-out', { savedKeysLeft: await off.eval(`Object.keys(localStorage).filter(k=>k==='ojs-session'||k.startsWith('ojs-state:'))`) });
 
   // A tournament with no scores at all: the ceremony report must stay short.
   if (process.env.OJS_EMPTY_FILES) {
@@ -192,5 +247,6 @@ try {
   result.ok = false; result.error = e.stack || String(e);
 } finally {
   await writeFile(`${out}/results.json`, JSON.stringify(result, null, 2));
+  net?.close();
   child.kill();
 }

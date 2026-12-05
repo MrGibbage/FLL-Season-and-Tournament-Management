@@ -122,3 +122,32 @@ These replace the workbook's "Enter Random Scores" and "Clear all scores" macros
   teams, names, PINs and settings, and starts a new tournament *generation*. Edits
   queued on an offline device before the clear carry the old generation, so the server
   refuses them (409) and the device discards them.
+
+## Working offline
+
+Venue Wi-Fi is unreliable, so a device that has opened a tournament once keeps working
+without a connection:
+
+- **The site is saved on the device** by a service worker (`web/sw.js`). The build fills in
+  the list of files `index.html` loads, stamped with the build version, so a deploy replaces
+  the saved copy instead of mixing old and new files. Page loads try the network first, so
+  everyone online gets a new deploy at once; with no connection the saved page opens. API
+  calls never go through the service worker.
+- **The last tournament data and the sign-in are saved too** (`ojs-state:<slug>` and
+  `ojs-session` in localStorage), refreshed whenever new data arrives. A reload, or a tab the
+  phone discarded, opens from them offline. Signing out deletes both. A 401 from the server
+  (session ended, PIN changed) deletes them as well.
+- **Unsent edits** stay in `ojs-pending:<slug>` as before and are sent when the connection
+  returns. They survive sign-out. Resending is safe: the server ignores a value it already
+  has. Requests time out after 20 seconds, so a stalled network counts as offline instead
+  of hanging.
+- **"All changes saved · ready offline"** in the header appears only when both the site and
+  the tournament data are on the device. That is the cue that it is safe to leave the Wi-Fi.
+- **Still needs a connection:** signing in, the Activity tab, admin pages, and seeing other
+  rooms' scores.
+- **Same score edited on two devices while offline:** the first to reconnect wins. The other
+  device is told its entry was not saved and is shown the value that was.
+
+`tests/e2e.mjs` covers this end to end. It runs a judge through a proxy it can take down,
+reloads twice with no connection, enters a score, reconnects, checks the score reached the
+server, and checks that signing out leaves no saved data.

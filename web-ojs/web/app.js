@@ -9,7 +9,9 @@
 
   // ------------------------------------------------------------ helpers
   async function api(method, url, body) {
-    const opts = { method, headers: {}, credentials: 'same-origin', cache: 'no-store' };
+    // A timeout makes a stalled venue network count as offline instead of hanging. Saves are safe to resend:
+    // the server ignores a value it already has.
+    const opts = { method, headers: {}, credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout?.(20000) };
     if (method !== 'GET') opts.headers['x-ojs'] = '1';
     if (body !== undefined) { opts.headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
     const r = await fetch(url, opts);
@@ -53,6 +55,18 @@
     return { ok: true, value: text };
   }
 
+  // ------------------------------------------------------------ copies kept on this device
+  // The sign-in and the last tournament data are kept so a reload, or a tab the phone discarded, opens offline.
+  // Signing out deletes them. Edits not yet sent are kept separately (ojs-pending:<slug>) and survive sign-out.
+  const SESSION_KEY = 'ojs-session', stateKey = slug => 'ojs-state:' + slug;
+  const saved = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }, // full storage: not fatal
+    forget() { Object.keys(localStorage).filter(k => k === SESSION_KEY || k.startsWith('ojs-state:')).forEach(k => localStorage.removeItem(k)); },
+  };
+  const offlineError = e => !e.status; // no HTTP status: the request never reached the server
+  let swReady = false; // the site itself is saved on this device
+
   // ------------------------------------------------------------ header + routing
   let session = null;
   let live = null;
@@ -65,6 +79,7 @@
   $('#signout').onclick = async () => {
     if (live?.pending.size && !confirm(`${live.pending.size} change(s) have not reached the server yet. They stay on this device and will be sent when you sign in again. Sign out anyway?`)) return;
     await api('POST', '/api/logout').catch(() => {});
+    saved.forget();
     live?.stop(); live = null; session = null;
     location.hash = '#/';
     route();
@@ -73,7 +88,12 @@
 
   async function route() {
     const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-    try { session = await api('GET', '/api/me'); } catch { session = null; }
+    try { session = await api('GET', '/api/me'); saved.set(SESSION_KEY, session); }
+    catch (e) {
+      // Offline: carry on as whoever signed in on this device. The server still checks every save once back online.
+      session = offlineError(e) ? saved.get(SESSION_KEY) : null;
+      if (!session) localStorage.removeItem(SESSION_KEY);
+    }
     if (parts[0] === 'admin') { live?.stop(); live = null; return session?.role === 'admin' ? adminPage() : adminLoginPage(); }
     if (parts[0] === 't' && parts[1]) {
       const slug = decodeURIComponent(parts[1]);
@@ -96,7 +116,8 @@
     header();
     main.onchange = main.onclick = main.onkeydown = null;
     let list = [];
-    try { list = await api('GET', '/api/tournaments'); } catch (e) { toast(e.message, true); }
+    try { list = await api('GET', '/api/tournaments'); }
+    catch (e) { toast(offlineError(e) ? 'No connection. Signing in needs one; after that, this device keeps working offline.' : e.message, true); }
     main.innerHTML = `<form class="card narrow" id="login">
       <h1>Sign in</h1>
       <p class="muted">For the judging team and tournament leadership.</p>
@@ -244,7 +265,16 @@
     }
     get isJa() { return session.role !== 'judge'; }
     async load() {
-      this.state = await api('GET', `/api/t/${this.slug}/state`);
+      try {
+        this.state = await api('GET', `/api/t/${this.slug}/state`);
+        this.saveState();
+      } catch (e) {
+        const copy = offlineError(e) && saved.get(stateKey(this.slug));
+        if (!copy) throw offlineError(e) ? new Error('No connection, and this device has no saved copy of this tournament yet. Open it once with a connection first.') : e;
+        this.state = copy.state;
+        this.status = 'offline';
+        toast(`No connection. Showing this tournament as of ${new Date(copy.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Keep entering scores; they're sent when you reconnect.`);
+      }
       // Entries saved by an older version carry no generation: they belong to the current one.
       for (const p of this.pending.values()) p.gen ??= this.state.tournament.generation;
       this.dropStale();
@@ -266,10 +296,13 @@
     }
     async reloadState() {
       this.state = await api('GET', `/api/t/${this.slug}/state`);
+      this.saveState();
       this.dropStale();
       this.render();
     }
     stop() { clearInterval(this.timer); window.removeEventListener('online', this.onOnline); }
+    /** The server's data as last seen (not this device's unsent edits, which persist() keeps). */
+    saveState() { this.stateSaved = saved.set(stateKey(this.slug), { at: Date.now(), state: this.state }); }
     persist() { localStorage.setItem(this.storeKey, JSON.stringify([...this.pending.values()].map(({ seq, ...p }) => p))); }
     value(key) { return this.pending.has(key) ? this.pending.get(key).value : this.state.cells[key] ?? null; }
     merged() {
@@ -302,6 +335,7 @@
         if (ch.cells.length) {
           for (const c of ch.cells) this.applyServer(c);
           this.state.rev = ch.rev;
+          this.saveState();
           this.render();
         } else this.state.rev = ch.rev;
         if (!this.pending.size) this.setStatus('saved');
@@ -335,6 +369,7 @@
           }
         }
         this.persist();
+        this.saveState();
         this.setStatus(this.pending.size ? 'busy' : 'saved');
       } catch (e) { this.handleError(e); } finally { this.flushing = false; }
       this.render();
@@ -350,7 +385,7 @@
       for (const [key, seq] of sent) if (this.pending.get(key)?.seq === seq) this.pending.delete(key);
     }
     handleError(e) {
-      if (e.status === 401) { this.stop(); toast('Your session ended. Sign in again; unsaved changes are kept on this device.', true); live = null; loginPage(this.slug); return; }
+      if (e.status === 401) { saved.forget(); this.stop(); toast('Your session ended. Sign in again; unsaved changes are kept on this device.', true); live = null; loginPage(this.slug); return; }
       this.setStatus('offline');
     }
     setStatus(status) {
@@ -359,6 +394,10 @@
       const n = this.pending.size;
       el.className = 'sync' + (status === 'busy' ? ' busy' : status === 'offline' ? ' offline' : '');
       el.textContent = status === 'offline' ? `Offline: ${n} change${n === 1 ? '' : 's'} waiting` : status === 'busy' ? `Saving ${n}…` : 'All changes saved';
+      // Only claim offline readiness when both the site and this tournament's data are on the device.
+      const ready = swReady && this.stateSaved !== false && !!saved.get(stateKey(this.slug));
+      if (status === 'saved' && ready) el.textContent += ' · ready offline';
+      el.title = ready ? 'This device has the site and this tournament saved. You can keep entering scores without a connection; keep this page open if you can.' : '';
     }
 
     // -------------------------------------------------------- rendering
@@ -366,7 +405,7 @@
       const allowed = TABS.filter(t => t[2] === 'all' || this.isJa);
       this.tab = allowed.some(t => t[0] === tab) ? tab : allowed[0][0];
       header(this.state.tournament.name);
-      this.setStatus(this.pending.size ? 'busy' : this.status);
+      this.setStatus(this.status !== 'offline' && this.pending.size ? 'busy' : this.status);
       main.onchange = ev => this.onChange(ev);
       main.onkeydown = ev => this.onKey(ev);
       main.onpaste = ev => this.onPaste(ev);
@@ -772,5 +811,9 @@
     }
   });
 
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {}); // no worker: everything still works online
+    navigator.serviceWorker.ready.then(() => { swReady = true; live?.setStatus(live.status); });
+  }
   route();
 })();
