@@ -1,0 +1,196 @@
+// End-to-end check of the web OJS in headless Chrome/Edge over the DevTools pipe.
+// Usage: node e2e.mjs <browser exe> <profile dir> <base url> <out dir> <admin password> <xlsm>...
+// Imports the workbooks through the admin page, edits a score as the JA, checks the
+// ceremony tab, and signs in as a judge. Writes results.json and screenshots to <out dir>.
+import { spawn } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
+
+const [exe, profile, base, out, adminPassword, ...files] = process.argv.slice(2);
+const child = spawn(exe, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--remote-debugging-pipe', '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true });
+let id = 0, buffer = '';
+const decoder = new StringDecoder('utf8'), waiting = new Map();
+child.stdio[4].on('data', chunk => {
+  buffer += decoder.write(chunk); let end;
+  while ((end = buffer.indexOf('\0')) >= 0) {
+    const raw = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+    if (!raw) continue;
+    const m = JSON.parse(raw);
+    if (m.id && waiting.has(m.id)) { const w = waiting.get(m.id); waiting.delete(m.id); m.error ? w.reject(Error(JSON.stringify(m.error))) : w.resolve(m.result); }
+  }
+});
+const rpc = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  const n = ++id; waiting.set(n, { resolve, reject });
+  child.stdio[3].write(JSON.stringify({ id: n, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function page(contextId) {
+  const { targetId } = await rpc('Target.createTarget', { url: 'about:blank', ...(contextId ? { browserContextId: contextId } : {}) });
+  const s = (await rpc('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+  await rpc('Page.enable', {}, s); await rpc('Runtime.enable', {}, s); await rpc('DOM.enable', {}, s);
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false }, s);
+  const errors = [];
+  return {
+    errors,
+    async eval(expression) {
+      const r = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, s);
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || JSON.stringify(r.exceptionDetails));
+      return r.result.value;
+    },
+    async waitFor(expression, what, ms = 20000) {
+      const start = Date.now();
+      while (Date.now() - start < ms) {
+        try { if (await this.eval(expression)) return; } catch { /* navigating */ }
+        await sleep(100);
+      }
+      throw Error('Timed out waiting for ' + what + '; page says: ' + (await this.eval('document.querySelector("main")?.innerText.slice(0, 400)').catch(() => '?')));
+    },
+    async go(url) { await rpc('Page.navigate', { url }, s); },
+    async files(selector, paths) {
+      const { root } = await rpc('DOM.getDocument', {}, s);
+      const { nodeId } = await rpc('DOM.querySelector', { nodeId: root.nodeId, selector }, s);
+      await rpc('DOM.setFileInputFiles', { nodeId, files: paths }, s);
+    },
+    async shot(name) {
+      const r = await rpc('Page.captureScreenshot', { format: 'png' }, s);
+      await writeFile(`${out}/${name}.png`, Buffer.from(r.data, 'base64'));
+    },
+  };
+}
+
+const result = { steps: [] };
+const step = (name, data = {}) => { result.steps.push({ name, ...data }); };
+try {
+  await rpc('Browser.getVersion');
+  const ja = await page();
+  await ja.go(base + '/#/admin');
+  await ja.waitFor('!!document.querySelector("#pw")', 'admin sign-in');
+  await ja.eval(`document.querySelector('#pw').value=${JSON.stringify(adminPassword)};document.querySelector('#login').requestSubmit();true`);
+  await ja.waitFor('!!document.querySelector("#import")', 'admin page');
+  step('admin signed in');
+  await ja.files('#files', files);
+  await ja.eval(`document.querySelector('#ja').value='111111';document.querySelector('#judge').value='222222';document.querySelector('#scores').checked=true;document.querySelector('#import').requestSubmit();true`);
+  await ja.waitFor('location.hash.startsWith("#/t/") && !!document.querySelector("table.grid")', 'results after import');
+  const slug = await ja.eval('decodeURIComponent(location.hash.split("/")[2])');
+  step('imported', { slug, notice: await ja.eval('document.querySelector(".notice")?.innerText'), rows: await ja.eval('document.querySelectorAll("table.grid tbody tr").length') });
+  await ja.shot('results');
+
+  // Edit a robot game score and confirm it reaches the server.
+  await ja.go(`${base}/#/t/${slug}/robot`);
+  await ja.waitFor('!!document.querySelector("input[data-field=RG3]")', 'robot game tab');
+  const [key, original] = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG3]');const o=el.value;el.value='77';el.dispatchEvent(new Event('change',{bubbles:true}));return [el.dataset.key,o];})()`);
+  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'save');
+  const saved = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.cells[${JSON.stringify(key)}])`);
+  step('edited robot game', { key, original, saved });
+  const bad = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG2]');el.value='999';el.dispatchEvent(new Event('change',{bubbles:true}));return el.classList.contains('invalid');})()`);
+  step('rejected out-of-range score', { flaggedInvalid: bad });
+  await ja.shot('robot');
+  for (const tab of ['ip', 'cv', 'teams', 'pods']) {
+    await ja.go(`${base}/#/t/${slug}/${tab}`);
+    await ja.waitFor('!!document.querySelector("table.grid tbody tr")', tab);
+    await ja.shot(tab);
+  }
+
+  // Put the score back so the ceremony check sees the imported, validated data.
+  await ja.go(`${base}/#/t/${slug}/robot`);
+  await ja.waitFor('!!document.querySelector("input[data-field=RG3]")', 'robot game tab');
+  await ja.eval(`(()=>{const el=document.querySelector('[data-key="${key}"]');el.value=${JSON.stringify(original)};el.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'restore');
+
+  await ja.go(`${base}/#/t/${slug}/ceremony`);
+  await ja.waitFor('!!document.querySelector("[data-refresh]")', 'ceremony tab');
+  step('ceremony', { text: await ja.eval('document.querySelector("main").innerText.slice(0, 1500)'), ready: await ja.eval('!!document.querySelector("button[data-out]")') });
+  if (await ja.eval('!!document.querySelector("button[data-out]")')) {
+    await ja.eval(`(()=>{const y=document.querySelector('#yes');if(y)y.value='YES';document.querySelector('button[data-out=script]').click();return true;})()`);
+    await sleep(800);
+  }
+  await ja.shot('ceremony');
+  await ja.go(`${base}/#/t/${slug}/activity`);
+  await ja.waitFor('!!document.querySelector("#activity table")', 'activity');
+  await ja.shot('activity');
+
+  // A judge, in a separate cookie jar, sees only the rubric tabs and cannot write robot scores.
+  const { browserContextId } = await rpc('Target.createBrowserContext');
+  const judge = await page(browserContextId);
+  await judge.go(`${base}/#/t/${slug}`);
+  await judge.waitFor('!!document.querySelector("#pin")', 'judge sign-in');
+  await judge.eval(`document.querySelector('#pin').value='222222';document.querySelector('#login').requestSubmit();true`);
+  await judge.waitFor('!!document.querySelector("table.grid")', 'judge view');
+  const tabs = await judge.eval('[...document.querySelectorAll(".tabs a")].map(a=>a.textContent)');
+  const forbidden = await judge.eval(`fetch('/api/t/${slug}/cells',{method:'PUT',headers:{'content-type':'application/json','x-ojs':'1'},body:JSON.stringify({changes:[{team:${key.split('|')[0]},field:'RG1',value:1}]})}).then(r=>r.status)`);
+  step('judge', { tabs, robotWriteStatus: forbidden });
+  await judge.shot('judge');
+  // Keyboard and pasting on the Robot Game tab.
+  await ja.go(`${base}/#/t/${slug}/robot`);
+  await ja.waitFor('!!document.querySelector("input[data-field=RG1]")', 'robot tab for paste');
+  const across = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG1]');el.focus();el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));return document.activeElement.dataset.key;})()`);
+  const gridPaste = await ja.eval(`(()=>{const el=document.querySelector('input[data-field=RG1]');const dt=new DataTransfer();dt.setData('text/plain','11\\t12\\t13\\n21\\t22\\t23\\n');el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
+    const rows=[...document.querySelectorAll('table.grid:not(#x) tbody tr')].filter(tr=>tr.querySelector('input[data-field=RG1]'));return rows.slice(0,2).map(tr=>[...tr.querySelectorAll('input[data-field^=RG]')].map(i=>i.value));})()`);
+  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'grid paste saved');
+  step('keyboard and grid paste', { enterMovedTo: across, firstTwoRows: gridPaste });
+  // Google Sheets panel: shuffled rows from both divisions, an extra column, an unknown team, an invalid score.
+  const sheet = 'Team Name\\tTeam #\\tMatch 1\\tMatch 2\\tMatch 3\\tTable\\nBrick Titans\\t61800\\t300\\t310\\t320\\tB\\nBrick Commanders\\t35481\\t200\\t999\\t210\\tA\\nNobody\\t99999\\t1\\t2\\t3\\tC\\nBrick Mavericks\\t2916\\t\\t150.0\\t\\tA';
+  await ja.eval(`(()=>{const d=document.querySelector('#sheet-panel');d.open=true;const t=document.querySelector('#sheet-text');t.value='${sheet}';t.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+  await ja.waitFor('!!document.querySelector("button[data-sheet=apply]")', 'sheet preview');
+  const preview = await ja.eval(`({summary:document.querySelector('#sheet-panel .notice').innerText,roles:[...document.querySelectorAll('select[data-map]')].map(s=>s.value),apply:document.querySelector('button[data-sheet=apply]').innerText})`);
+  await ja.shot('sheet-preview');
+  await ja.eval(`document.querySelector('button[data-sheet=apply]').click();true`);
+  await ja.waitFor(`document.querySelector('#sync').textContent==='All changes saved'`, 'sheet apply saved');
+  const after = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>({'61800':[1,2,3].map(i=>s.cells['61800|RG'+i]),'35481':[1,2,3].map(i=>s.cells['35481|RG'+i]),'2916':[1,2,3].map(i=>s.cells['2916|RG'+i])}))`);
+  step('sheet paste', { preview, after });
+
+  // Renaming a team: Enter saves, the name reaches the server and the ceremony.
+  await ja.go(`${base}/#/t/${slug}/teams`);
+  await ja.waitFor('!!document.querySelector("input[data-rename]")', 'teams tab');
+  const renamed = await ja.eval(`(()=>{const el=document.querySelector('input[data-rename]');el.focus();el.value='Renamed Robots';el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));return Number(el.dataset.rename);})()`);
+  await ja.waitFor(`document.querySelector('#rename-${renamed}')?.defaultValue==='Renamed Robots'`, 'rename saved');
+  const serverName = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.teams.find(t=>t.number===${renamed}).name)`);
+  const escaped = await ja.eval(`(()=>{const el=document.querySelector('#rename-${renamed}');el.focus();el.value='Oops';el.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return el.value;})()`);
+  await ja.go(`${base}/#/t/${slug}/ceremony`);
+  await ja.waitFor('!!document.querySelector("[data-refresh]")', 'ceremony after rename');
+  const inCeremony = await ja.eval(`(()=>{const y=document.querySelector('#yes');if(y)y.value='YES';const b=document.querySelector('button[data-out=script]');if(!b)return 'no ceremony';b.click();return new Promise(r=>setTimeout(()=>r(document.querySelector('#preview').srcdoc.includes('Renamed Robots')),300));})()`);
+  step('rename team', { team: renamed, serverName, afterEscape: escaped, inCeremony });
+  await ja.go(`${base}/#/t/${slug}/teams`);
+  await ja.waitFor('!!document.querySelector("input[data-rename]")', 'teams tab again');
+  await ja.shot('teams-rename');
+
+  // A tournament with no scores at all: the ceremony report must stay short.
+  if (process.env.OJS_EMPTY_FILES) {
+    await ja.go(base + '/#/admin');
+    await ja.waitFor('!!document.querySelector("#import")', 'admin page again');
+    await ja.files('#files', process.env.OJS_EMPTY_FILES.split('|'));
+    await ja.eval(`document.querySelector('#ja').value='333333';document.querySelector('#judge').value='444444';document.querySelector('#scores').checked=false;document.querySelector('#import').requestSubmit();true`);
+    await ja.waitFor(`location.hash.startsWith("#/t/") && !location.hash.includes(${JSON.stringify(slug)}) && !!document.querySelector("table.grid")`, 'empty import');
+    const empty = await ja.eval('decodeURIComponent(location.hash.split("/")[2])');
+    await ja.go(`${base}/#/t/${empty}/ceremony`);
+    await ja.waitFor('!!document.querySelector("[data-refresh]")', 'empty ceremony');
+    step('empty ceremony', { slug: empty, items: await ja.eval('document.querySelectorAll("main li").length'), text: await ja.eval('document.querySelector("main").innerText.slice(0, 1500)') });
+    await ja.shot('ceremony-empty');
+
+    // Testing & training: fill random scores, check the ceremony sees complete scores, then clear.
+    await ja.go(`${base}/#/t/${empty}/practice`);
+    await ja.waitFor('!!document.querySelector("button[data-practice=random]")', 'practice tab');
+    await ja.eval('document.querySelector("button[data-practice=random]").click();true');
+    await ja.waitFor('document.querySelector("main").innerText.includes("Practice data.")', 'practice banner');
+    const filled = await ja.eval(`fetch('/api/t/${empty}/state').then(r=>r.json()).then(s=>({cells:Object.keys(s.cells).length,teams:s.teams.length,practice:s.tournament.practice,generation:s.tournament.generation}))`);
+    await ja.shot('practice-filled');
+    await ja.go(`${base}/#/t/${empty}/ceremony`);
+    await ja.waitFor('!!document.querySelector("[data-refresh]")', 'ceremony after practice');
+    step('practice filled', { ...filled, ceremony: await ja.eval('document.querySelector("main").innerText.slice(0, 900)') });
+    await ja.shot('ceremony-practice');
+    await ja.go(`${base}/#/t/${empty}/practice`);
+    await ja.waitFor('!!document.querySelector("#practice-confirm")', 'practice tab again');
+    await ja.eval(`document.querySelector('#practice-confirm').value='CLEAR';document.querySelector('button[data-practice=clear]').click();true`);
+    await ja.waitFor('!document.querySelector("main").innerText.includes("Practice data.")', 'cleared');
+    const cleared = await ja.eval(`fetch('/api/t/${empty}/state').then(r=>r.json()).then(s=>({cells:Object.keys(s.cells).length,practice:s.tournament.practice,generation:s.tournament.generation}))`);
+    step('practice cleared', cleared);
+    await ja.shot('practice-cleared');
+  }
+  result.ok = true;
+} catch (e) {
+  result.ok = false; result.error = e.stack || String(e);
+} finally {
+  await writeFile(`${out}/results.json`, JSON.stringify(result, null, 2));
+  child.kill();
+}

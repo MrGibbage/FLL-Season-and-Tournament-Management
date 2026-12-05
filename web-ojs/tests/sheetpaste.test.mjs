@@ -1,0 +1,57 @@
+// node --test web-ojs/tests/sheetpaste.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const S = require('../web/sheetpaste.js');
+
+const teams = new Map([[101, { name: 'Alpha', division: 'D1' }], [202, { name: 'Bravo', division: 'D2' }], [303, { name: 'Charlie', division: 'D1' }]]);
+const check = (field, raw) => {
+  const n = S.whole(raw);
+  if (field.startsWith('GP')) return [0, 2, 3, 4].includes(n) ? { ok: true, value: n } : { ok: false, msg: 'GP' };
+  return n <= 530 ? { ok: true, value: n } : { ok: false, msg: 'range' };
+};
+
+test('parses Google Sheets clipboard text, including quoted cells', () => {
+  assert.deepEqual(S.parseTsv('a\tb\r\n1\t2\n'), [['a', 'b'], ['1', '2']]);
+  assert.deepEqual(S.parseTsv('"x\ty"\t"say ""hi"""\n"two\nlines"\t3'), [['x\ty', 'say "hi"'], ['two\nlines', '3']]);
+  assert.deepEqual(S.parseTsv('245'), [['245']]);
+});
+
+test('reads headers, in any column order, with extra columns', () => {
+  const rows = S.parseTsv('Team Name\tTeam #\tMatch 1\tMatch 2\tMatch 3\tGP 1\tTable\nAlpha\t101\t200\t215.0\t\t3\tA');
+  const { header, roles } = S.guessRoles(rows, [...teams.keys()]);
+  assert.equal(header, true);
+  assert.deepEqual(roles, ['', 'team', 'RG1', 'RG2', 'RG3', 'GP1', '']);
+});
+
+test('without headers, finds the team column and the next three number columns', () => {
+  const rows = S.parseTsv('Alpha\t101\t200\t210\t190\nBravo\t202\t100\t\t120');
+  const { header, roles } = S.guessRoles(rows, [...teams.keys()]);
+  assert.equal(header, false);
+  assert.deepEqual(roles, ['', 'team', 'RG1', 'RG2', 'RG3']);
+});
+
+test('plans new, changed, unchanged, invalid and unknown entries; blanks never clear', () => {
+  const rows = S.parseTsv('Team\tR1\tR2\tR3\n101\t200\t\t999\n202\t150\t160\t170\n404\t1\t2\t3\n101\t5\t5\t5');
+  const current = (team, field) => ({ '202|RG1': 150, '202|RG2': 100, '101|RG2': 77 })[team + '|' + field] ?? null;
+  const p = S.plan(rows, true, ['team', 'RG1', 'RG2', 'RG3'], teams, current, check);
+  assert.deepEqual(p.counts, { new: 2, change: 1, same: 1, invalid: 1, unknown: 1, duplicate: 1 });
+  assert.deepEqual(p.changes, [
+    { team: 101, field: 'RG1', value: 200, status: 'new' },
+    { team: 202, field: 'RG2', value: 160, status: 'change' },
+    { team: 202, field: 'RG3', value: 170, status: 'new' },
+  ]);
+  assert.equal(p.rows[0].cells.RG2.status, 'blank');
+});
+
+test('reports a missing team column', () => {
+  assert.match(S.plan([['1', '2']], false, ['RG1', 'RG2'], teams, () => null, check).error, /team number/);
+});
+
+test('recognizes OJS-style and short headers', () => {
+  const rows = S.parseTsv('Team #\tRobot Game 1 Score\tRobot Game 2 Score\tRobot Game 3 Score\tHighest\n101\t1\t2\t3\t3');
+  assert.deepEqual(S.guessRoles(rows, [...teams.keys()]).roles, ['team', 'RG1', 'RG2', 'RG3', '']);
+  const short = S.parseTsv('#\t1\t2\t3\n101\t5\t6\t7');
+  assert.deepEqual(S.guessRoles(short, [...teams.keys()]).roles, ['team', 'RG1', 'RG2', 'RG3']);
+});

@@ -44,3 +44,10 @@ dist/**
 build/
 build/**
 version.py
+
+# Web OJS: local databases (PIN hashes, scores) and test output
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+node_modules/
