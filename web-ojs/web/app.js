@@ -842,14 +842,16 @@
       this.sched ??= { text: '', replace: true };
       const sp = this.sched.result;
       const preview = sp ? `<div class="notice ${sp.entries.length && !sp.problems.length ? 'good' : 'warn'}">
-          ${sp.entries.length ? `<b>${sp.entries.length} team${sp.entries.length === 1 ? '' : 's'}</b> in <b>${new Set(sp.entries.map(e => e.room)).size} room${new Set(sp.entries.map(e => e.room)).size === 1 ? '' : 's'}</b>: ${[...new Set(sp.entries.map(e => e.room))].map(esc).join(', ')}.` : 'No teams found. Copy the room, time and team number columns, or a grid with rooms across the top.'}
+          ${sp.entries.length ? `<b>${sp.entries.length} team${sp.entries.length === 1 ? '' : 's'}</b> in <b>${new Set(sp.entries.map(e => e.room)).size} room${new Set(sp.entries.map(e => e.room)).size === 1 ? '' : 's'}</b>: ${[...new Set(sp.entries.map(e => e.room))].map(esc).join(', ')}.` : sp.unknownTeams.length ? `<b>None of the team numbers in this paste are in ${esc(this.state.tournament.name)}</b> (for example ${sp.unknownTeams.slice(0, 3).join(', ')}). Is this the right tournament's schedule?` : 'No teams found. The paste needs a Team # column, a room column and a time column, like the sample above.'}
           ${sp.problems.length ? `<ul>${sp.problems.slice(0, 8).map(m => `<li>${esc(m)}</li>`).join('')}${sp.problems.length > 8 ? `<li>…and ${sp.problems.length - 8} more</li>` : ''}</ul>` : ''}</div>
         ${sp.entries.length ? `<label><input type="checkbox" id="sched-replace" ${this.sched.replace ? 'checked' : ''}> Take teams that aren't in this paste out of their rooms</label>
           <div class="row"><button data-sched="apply">Apply schedule</button><button class="secondary" data-sched="clear">Clear</button></div>` : ''}` : '';
       return `<div class="card"><h2>Judging rooms</h2>${summary}${rooms.size && unassigned ? `<p class="notice warn">${unassigned} team${unassigned === 1 ? ' is' : 's are'} not in a room yet.</p>` : ''}
           <p class="muted">Judges sign in with the judge PIN and pick their room. They see only that room's teams, without rankings. <b>Open</b> shows a room exactly as its judges see it.</p></div>
         <details class="card" id="sched-panel" ${this.sched.open || !rooms.size ? 'open' : ''}><summary><b>Paste the judging schedule</b></summary>
-          <p class="muted">Copy from the schedule spreadsheet and paste here. Either one row per team with room, time and team number columns (any order; a header row is fine), or a grid with room names across the top, times down the side and team numbers in the cells.</p>
+          <p>Select the schedule in your spreadsheet (Excel or Google Sheets), copy it, and paste it below. One row per team works best, for example:</p>
+          ${this.scheduleSample()}
+          <p class="muted">Columns can be in any order, a header row is fine, and other columns (team name, division) are ignored. Times can be written 9:00, 9:00 AM or 0900. A grid also works: room names across the top, times down the left side, team numbers in the cells.</p>
           <textarea id="sched-text" rows="6" placeholder="Paste the schedule here">${esc(this.sched.text)}</textarea>${preview}</details>
         <div class="grid-wrap"><table class="grid"><thead><tr><th>Team #</th><th class="name">Team Name</th>${multi ? '<th>Division</th>' : ''}<th class="name">Judging room</th><th>Time</th></tr></thead><tbody>
         ${teams.map(t => `<tr><td class="num">${t.number}</td><td class="name">${esc(t.name)}</td>${multi ? `<td>${esc(t.division.replace('D', 'Division '))}</td>` : ''}
@@ -857,6 +859,12 @@
           <td><input class="cell wide" id="slot-${t.number}" data-sched-team="${t.number}" value="${esc(t.slot)}" maxlength="20" autocomplete="off" inputmode="text" aria-label="Team ${t.number} judging time"></td></tr>`).join('')}
         </tbody></table></div><datalist id="room-names">${[...rooms.keys()].map(r => `<option value="${esc(r)}">`).join('')}</datalist>
         <p class="muted">Changes save when you leave the box. Judges in a room see changes within a few seconds.</p>`;
+    }
+    /** A small example schedule using this tournament's own teams. */
+    scheduleSample() {
+      const teams = [...this.state.teams].sort((a, b) => a.number - b.number).slice(0, 4);
+      const rows = teams.map((t, i) => `<tr><td>${t.number}</td><td>${esc(t.name)}</td><td>Room ${(i % 2) + 1}</td><td>${9 + Math.floor(i / 2)}:00</td></tr>`).join('');
+      return `<table class="plain sample"><tr><th>Team #</th><th>Team Name</th><th>Judging Room</th><th>Time</th></tr>${rows}<tr><td colspan="4" class="muted">…one row for every team</td></tr></table>`;
     }
     schedText(text) {
       this.sched.text = text;

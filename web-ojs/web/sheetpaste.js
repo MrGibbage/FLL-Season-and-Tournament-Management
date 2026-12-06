@@ -93,43 +93,79 @@
     return out;
   }
 
+  // 9:00, 9.00, 9:00 AM. A whole column may also use 24-hour times without a colon (0900, 1430).
   const TIME = /^\d{1,2}[:.]\d{2}(\s*[ap]\.?m\.?)?$/i;
+  const HHMM = /^([01]?\d|2[0-3])[0-5]\d$/;
+  const BORDER = /^[\s|│┃:+\-─━═┼┬┴├┤┌┐└┘╪╞╡╋┳┻┣┫┏┓┗┛]*$/;
+  /** Rows of cells from pasted text: tab-separated (a spreadsheet), a drawn or Markdown table
+      (cells between │ or |), or columns lined up with two or more spaces. */
+  function scheduleRows(text) {
+    text = String(text ?? '');
+    if (text.includes('\t')) return parseTsv(text);
+    const lines = text.replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim() && !BORDER.test(l));
+    if (/[|│┃]/.test(text)) return lines.map(l => l.replace(/^\s*[|│┃]|[|│┃]\s*$/g, '').split(/[|│┃]/));
+    return lines.map(l => l.trim().split(/\s{2,}/));
+  }
+  const slotText = c => (HHMM.test(c) ? `${Number(c.slice(0, -2))}:${c.slice(-2)}` : c);
+
   /** A judging schedule pasted from a spreadsheet. Two layouts are understood:
       one row per team (room, time and team # columns in any order, header row optional), or
       a grid with room names across the top, times down the side and team numbers in the cells.
-      Returns { layout, entries: [{ team, room, slot }], problems: [message] }. */
+      Returns { layout, entries: [{ team, room, slot }], problems: [message], unknownTeams: [numbers] }.
+      unknownTeams lists team numbers in the paste that are not in this tournament (a wrong tournament, usually). */
   function parseSchedule(text, teamNumbers) {
     const known = new Set(teamNumbers);
-    const rows = parseTsv(text).map(r => r.map(c => String(c ?? '').trim())).filter(r => r.some(Boolean));
+    const rows = scheduleRows(text).map(r => r.map(c => String(c ?? '').trim())).filter(r => r.some(Boolean));
     const lead = c => { const m = /^#?\s*(\d{1,6})\b/.exec(c); return m ? Number(m[1]) : null; };
     const numeric = c => /^#?\s*\d+$/.test(c);
     const width = Math.max(0, ...rows.map(r => r.length));
     const cols = [...Array(width).keys()];
     const col = j => rows.map(r => r[j] ?? '');
     const share = (j, test) => { const f = col(j).filter(Boolean); return f.length ? f.filter(test).length / f.length : 0; };
-    const entries = [], problems = [], seen = new Set();
+    const distinct = j => new Set(col(j).filter(Boolean)).size;
+    const entries = [], problems = [], seen = new Set(), unknown = new Set();
     const add = (team, room, slot, where) => {
-      if (!known.has(team)) { problems.push(`${where}: team ${team} is not in this tournament`); return; }
+      if (!known.has(team)) { unknown.add(team); problems.push(`${where}: team ${team} is not in this tournament`); return; }
       if (seen.has(team)) { problems.push(`${where}: team ${team} is listed more than once`); return; }
       if (!room) { problems.push(`${where}: team ${team} has no room`); return; }
       seen.add(team);
-      entries.push({ team, room, slot });
+      entries.push({ team, room, slot: slotText(slot) });
+    };
+    const done = layout => {
+      // Nothing matched at all: say so once instead of listing every row.
+      if (!entries.length && unknown.size) return { layout, entries, problems: [], unknownTeams: [...unknown] };
+      return { layout, entries, problems, unknownTeams: [...unknown] };
     };
     // Team numbers in more than one column means a grid; in exactly one, that column is Team #.
-    const teamCols = cols.filter(j => share(j, c => known.has(lead(c))) >= 0.5);
+    let teamCols = cols.filter(j => share(j, c => known.has(lead(c))) >= 0.5);
+    if (!teamCols.length) {
+      // No known teams anywhere. If one column still looks like team numbers (mostly 3-6 digit numbers,
+      // all different), read it as Team # so the problem can be reported as a wrong tournament.
+      const looks = cols.filter(j => share(j, c => /^#?\s*\d{3,6}$/.test(c)) >= 0.5 && distinct(j) >= col(j).filter(Boolean).length - 1);
+      if (looks.length === 1) teamCols = looks;
+    }
     const teamCol = teamCols.length === 1 ? teamCols[0] : undefined;
     if (teamCol !== undefined) {
       const others = cols.filter(j => j !== teamCol);
-      const timeCol = others.find(j => share(j, c => TIME.test(c)) >= 0.5);
+      const timeCol = others.find(j => share(j, c => TIME.test(c)) >= 0.5) ?? others.find(j => share(j, c => HHMM.test(c)) >= 0.5);
       // Of the remaining text columns, rooms repeat down theirs; team names do not.
-      const distinct = j => new Set(col(j).filter(Boolean)).size;
       const roomCol = others.filter(j => j !== timeCol && share(j, c => !numeric(c)) >= 0.5).sort((a, b) => distinct(a) - distinct(b))[0];
+      // Room names are the values that repeat down the room column. A row whose cells shifted
+      // (space-aligned text where one gap was a single space) is matched by those names instead.
+      const counts = new Map();
+      if (roomCol !== undefined) col(roomCol).filter(c => c && !numeric(c)).forEach(c => counts.set(c, (counts.get(c) || 0) + 1));
+      const roomNames = new Set([...counts].filter(([, n]) => n > 1).map(([c]) => c));
+      const isTime = c => TIME.test(c) || HHMM.test(c);
       rows.forEach((r, i) => {
         const cell = r[teamCol] ?? '';
         if (!numeric(cell)) return; // a header row
-        add(lead(cell), roomCol === undefined ? '' : r[roomCol] ?? '', timeCol === undefined ? '' : r[timeCol] ?? '', `Row ${i + 1}`);
+        let room = roomCol === undefined ? '' : r[roomCol] ?? '';
+        if (roomNames.size && !roomNames.has(room)) room = r.find(c => roomNames.has(c)) ?? (numeric(room) || isTime(room) ? '' : room);
+        let slot = timeCol === undefined ? '' : r[timeCol] ?? '';
+        if (timeCol !== undefined && !isTime(slot)) slot = [...r].reverse().find((c, k) => r.length - 1 - k !== teamCol && isTime(c)) ?? '';
+        add(lead(cell), room, slot, `Row ${i + 1}`);
       });
-      return { layout: 'rows', entries, problems };
+      return done('rows');
     }
     const header = rows[0] || [];
     rows.slice(1).forEach((r, i) => {
@@ -140,7 +176,7 @@
         if (team !== null) add(team, header[j] || '', t >= 0 ? r[t] : '', `Row ${i + 2}`);
       });
     });
-    return { layout: 'grid', entries, problems };
+    return done('grid');
   }
 
   /** Minutes after midnight for sorting schedule times. 24-hour times are taken as written;

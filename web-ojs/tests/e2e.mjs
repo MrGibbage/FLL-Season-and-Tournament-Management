@@ -164,6 +164,7 @@ try {
   await ja.eval(`(()=>{const t=document.querySelector('#sched-text');t.value=${JSON.stringify(schedule)};t.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
   await ja.waitFor('!!document.querySelector("button[data-sched=apply]")', 'schedule preview');
   const schedPreview = await ja.eval(`document.querySelector('#sched-panel .notice').innerText`);
+  await ja.shot('rooms-paste');
   await ja.eval(`document.querySelector('button[data-sched=apply]').click();true`);
   await ja.waitFor('!!document.querySelector("button[data-open-room]")', 'rooms summary');
   const roomA = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.teams.filter(t=>t.room==='Room A').map(t=>t.number))`);
