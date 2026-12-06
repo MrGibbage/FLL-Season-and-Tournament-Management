@@ -51,6 +51,8 @@ table.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-siz
 .grid input.cell { width: 3.6rem; padding: .3rem; text-align: center; border: 1px solid var(--line); border-radius: 4px; font: inherit; font-variant-numeric: tabular-nums; }
 .grid input.cell.wide { width: 5rem; }
 .grid input.cell.text { width: 16rem; text-align: left; }
+.grid td.note, .grid th.note { min-width: 8rem; width: 100%; }
+.grid td.note input.cell.text { width: 100%; }
 .grid input.cell.pending, .grid select.pending { border-color: var(--accent); background: var(--accent-soft); }
 .grid input.cell.invalid { border-color: var(--bad); background: var(--bad-soft); }
 .grid select { width: auto; padding: .25rem; }

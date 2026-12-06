@@ -19,10 +19,6 @@
     const s = scores.map(num).sort((a, b) => b - a);
     return s[0] + 0.0001 * s[1] + 0.0000001 * s[2];
   }
-  function geomean(values) {
-    if (values.some(v => !(v > 0))) return 0; // GEOMEAN errors on 0; the OJS shows 0.
-    return Math.exp(values.reduce((s, v) => s + Math.log(v), 0) / values.length);
-  }
 
   /** Compute one division. get(teamNumber, field) returns the stored input or null. */
   function computeDivision(teams, get) {
@@ -51,9 +47,6 @@
     set('cvRank', ranks(rows.map(r => r.cvScore)));
     set('champScore', rows.map(r => r.rgRank + r.cvRank + r.ipRank + r.rdRank));
     set('champRank', ranks(rows.map(r => r.champScore), true));
-    // Info-only overall score. The workbook's own ranking column is broken (docs/ojs-map.md).
-    set('geoScore', rows.map(r => geomean([r.rgMax, r.cvScore, r.ipScore, r.rdScore])));
-    set('geoRank', ranks(rows.map(r => r.geoScore)));
     return rows;
   }
 
@@ -129,7 +122,7 @@
     }));
   }
 
-  const api = { IP, RD, ROUNDS, ADVANCE, ranks, robotMax, geomean, computeDivision, computeAll, divisions, awardLabels, advancingCount, podAnalysis, toastBooks };
+  const api = { IP, RD, ROUNDS, ADVANCE, ranks, robotMax, computeDivision, computeAll, divisions, awardLabels, advancingCount, podAnalysis, toastBooks };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.OjsCalc = Object.freeze(api);
 })(typeof window !== 'undefined' ? window : globalThis);

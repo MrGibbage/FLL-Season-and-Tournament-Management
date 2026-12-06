@@ -40,7 +40,7 @@ All of these are already reimplemented in JavaScript in `browser-toast/core.js`
   computed within a division. On the web, a team has a division field and ranks
   are partitioned by it.
 - **Geometric mean** (columns U–V, "Testing Items, Info Only"): GEOMEAN of max RG, CV,
-  IP and RD scores. Not used for awards.
+  IP and RD scores. Not used for awards, and the web OJS does not show it.
 
 ## Validation rules (from TOAST)
 

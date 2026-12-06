@@ -615,16 +615,16 @@
         ${th('number', 'Team #')}${th('name', 'Team Name', 'name')}${pods ? '<th>Pod</th>' : ''}
         ${th('rgMax', 'Robot Game Best')}${th('rgRank', 'Robot Game Rank')}${th('cvRank', 'Core Values Rank')}${th('ipRank', 'Innovation Project Rank')}${th('rdRank', 'Robot Design Rank')}
         ${th('champScore', "Champion's Score")}${th('champRank', "Champion's Rank")}<th>Award</th><th>Advance?</th>
-        ${th('cvScore', 'CV Score')}${th('ipScore', 'IP Score')}${th('rdScore', 'RD Score')}${th('geoRank', 'Overall (geo. mean) Rank')}<th class="name">Notes</th></tr></thead><tbody>
+        ${th('cvScore', 'CV Score')}${th('ipScore', 'IP Score')}${th('rdScore', 'RD Score')}<th class="name note">Notes</th></tr></thead><tbody>
         ${rows.map(r => `<tr class="${r.award ? 'awarded' : ''}">
           <td class="num">${r.team.number}</td><td class="name">${esc(r.team.name)}</td>${pods ? `<td>${r.team.pod ?? ''}</td>` : ''}
           <td class="num">${r.rgBest}</td><td class="num ${r.rgRank === 1 ? 'best' : ''}">${r.rgRank}</td><td class="num">${r.cvRank}</td><td class="num">${r.ipRank}</td><td class="num">${r.rdRank}</td>
           <td class="num">${r.champScore}</td><td class="num strong ${r.champRank <= adv ? 'best' : ''}">${r.champRank}</td>
           <td class="${dups.includes(r.award) ? 'dup' : ''}">${this.select(r.team, 'AWARD', labels)}</td>
           <td class="${r.advance === 'Yes' ? 'yes' : r.advance === 'Alt' ? 'alt' : ''}">${this.select(r.team, 'ADV', C.ADVANCE)}</td>
-          <td class="num">${r.cvScore}</td><td class="num">${r.ipScore}</td><td class="num">${r.rdScore}</td><td class="num" title="Score ${fmt(r.geoScore, 1)}">${r.geoRank}</td>
-          <td class="name">${this.input(r.team, 'NOTE', 'text')}</td></tr>`).join('')}
-        </tbody></table></div><p class="muted">Highlighted ranks: Champion's places within the advancing count, and Robot Game rank 1. The overall (geometric mean) rank is for information only.</p>`;
+          <td class="num">${r.cvScore}</td><td class="num">${r.ipScore}</td><td class="num">${r.rdScore}</td>
+          <td class="name note">${this.input(r.team, 'NOTE', 'text')}</td></tr>`).join('')}
+        </tbody></table></div><p class="muted">Highlighted ranks: Champion's places within the advancing count, and Robot Game rank 1.</p>`;
     }
     teamRows() { return [...this.rows()].sort((a, b) => a.team.number - b.team.number); }
     tab_robot() {
