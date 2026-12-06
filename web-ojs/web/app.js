@@ -440,6 +440,28 @@
       const pending = this.pending.has(key) ? ' pending' : '';
       return `<input class="cell ${cls}${pending}" data-key="${key}" data-field="${field}" value="${esc(v ?? '')}" inputmode="${cls.includes('text') ? 'text' : 'numeric'}" autocomplete="off" aria-label="Team ${team.number} ${esc(fieldLabel(field))}">`;
     }
+    /** The Results notes column: an icon that opens the notes dialog, filled when the team has notes. */
+    noteButton(team) {
+      const key = team.number + '|NOTE', v = this.value(key) ?? '';
+      const label = `${v ? 'View or edit' : 'Add'} notes for team ${team.number}`;
+      const icon = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 4h16v12H8l-4 4z" fill="' + (v ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+      return `<button type="button" class="note-btn${v ? ' has' : ''}${this.pending.has(key) ? ' pending' : ''}" data-note="${team.number}" title="${esc(v || label)}" aria-label="${esc(label)}">${icon}</button>`;
+    }
+    /** A modal with a multiline box for one team's notes. It lives outside main, so background syncs don't redraw it. */
+    openNote(number) {
+      const team = this.state.teams.find(t => t.number === number), key = number + '|NOTE';
+      let d = $('#note-dialog');
+      if (!d) { d = document.createElement('dialog'); d.id = 'note-dialog'; document.body.append(d); }
+      d.innerHTML = `<form method="dialog"><h2>Notes: ${number} ${esc(team?.name ?? '')}</h2>
+        <textarea rows="8" maxlength="2000" aria-label="Notes for team ${number}">${esc(this.value(key) ?? '')}</textarea>
+        <div class="note-actions"><span class="muted">Ctrl+Enter saves · Esc cancels</span><button value="cancel" class="secondary">Cancel</button><button value="save">Save</button></div></form>`;
+      const text = d.querySelector('textarea');
+      text.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); d.close('save'); } };
+      d.onclose = () => { if (d.returnValue === 'save') this.edit(number, 'NOTE', text.value.trim() || null); };
+      d.returnValue = '';
+      d.showModal();
+      text.focus();
+    }
     select(team, field, options) {
       const key = team.number + '|' + field, v = this.value(key) ?? '';
       const opts = ['', ...options];
@@ -589,6 +611,8 @@
       if (ev.target.closest('[data-refresh]')) { this.render(true); return; }
       const sheetButton = ev.target.closest('button[data-sheet]');
       if (sheetButton) { if (sheetButton.dataset.sheet === 'apply') this.sheetApply(); else { this.sheetText(''); this.render(); } return; }
+      const note = ev.target.closest('button[data-note]');
+      if (note) { this.openNote(Number(note.dataset.note)); return; }
       const practice = ev.target.closest('button[data-practice]');
       if (practice) { this.practice(practice.dataset.practice, practice); return; }
       const th = ev.target.closest('th[data-sort]');
@@ -615,7 +639,7 @@
         ${th('number', 'Team #')}${th('name', 'Team Name', 'name')}${pods ? '<th>Pod</th>' : ''}
         ${th('rgMax', 'Robot Game Best')}${th('rgRank', 'Robot Game Rank')}${th('cvRank', 'Core Values Rank')}${th('ipRank', 'Innovation Project Rank')}${th('rdRank', 'Robot Design Rank')}
         ${th('champScore', "Champion's Score")}${th('champRank', "Champion's Rank")}<th>Award</th><th>Advance?</th>
-        ${th('cvScore', 'CV Score')}${th('ipScore', 'IP Score')}${th('rdScore', 'RD Score')}<th class="name note">Notes</th></tr></thead><tbody>
+        ${th('cvScore', 'CV Score')}${th('ipScore', 'IP Score')}${th('rdScore', 'RD Score')}<th>Notes</th></tr></thead><tbody>
         ${rows.map(r => `<tr class="${r.award ? 'awarded' : ''}">
           <td class="num">${r.team.number}</td><td class="name">${esc(r.team.name)}</td>${pods ? `<td>${r.team.pod ?? ''}</td>` : ''}
           <td class="num">${r.rgBest}</td><td class="num ${r.rgRank === 1 ? 'best' : ''}">${r.rgRank}</td><td class="num">${r.cvRank}</td><td class="num">${r.ipRank}</td><td class="num">${r.rdRank}</td>
@@ -623,7 +647,7 @@
           <td class="${dups.includes(r.award) ? 'dup' : ''}">${this.select(r.team, 'AWARD', labels)}</td>
           <td class="${r.advance === 'Yes' ? 'yes' : r.advance === 'Alt' ? 'alt' : ''}">${this.select(r.team, 'ADV', C.ADVANCE)}</td>
           <td class="num">${r.cvScore}</td><td class="num">${r.ipScore}</td><td class="num">${r.rdScore}</td>
-          <td class="name note">${this.input(r.team, 'NOTE', 'text')}</td></tr>`).join('')}
+          <td>${this.noteButton(r.team)}</td></tr>`).join('')}
         </tbody></table></div><p class="muted">Highlighted ranks: Champion's places within the advancing count, and Robot Game rank 1.</p>`;
     }
     teamRows() { return [...this.rows()].sort((a, b) => a.team.number - b.team.number); }

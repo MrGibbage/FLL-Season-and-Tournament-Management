@@ -100,6 +100,27 @@ try {
   const slug = await ja.eval('decodeURIComponent(location.hash.split("/")[2])');
   step('imported', { slug, notice: await ja.eval('document.querySelector(".notice")?.innerText'), rows: await ja.eval('document.querySelectorAll("table.grid tbody tr").length') });
   await ja.shot('results');
+  step('results width', { overflow: await ja.eval(`(()=>{const w=document.querySelector('.grid-wrap');return w.scrollWidth-w.clientWidth;})()`) });
+
+  // Notes: the icon opens a dialog, a multiline note saves and fills the icon, Ctrl+Enter saves, Cancel changes nothing.
+  const noteTeam = await ja.eval(`document.querySelector('button[data-note]:not(.has)').dataset.note`);
+  const noteSel = `button[data-note="${noteTeam}"]`, serverNote = `fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>s.cells['${noteTeam}|NOTE'] ?? null)`;
+  await ja.eval(`document.querySelector('${noteSel}').click();true`);
+  await ja.waitFor(`document.querySelector('#note-dialog')?.open`, 'notes dialog');
+  await ja.eval(`document.querySelector('#note-dialog textarea').value='Line one\\nLine two';true`);
+  await ja.shot('notes-dialog');
+  await ja.eval(`document.querySelector('#note-dialog button[value=save]').click();true`);
+  await ja.waitFor(`!document.querySelector('#note-dialog').open && document.querySelector('#sync').textContent.startsWith('All changes saved') && document.querySelector('${noteSel}').classList.contains('has')`, 'note saved');
+  const noteSaved = await ja.eval(serverNote);
+  await ja.eval(`document.querySelector('${noteSel}').click();true`);
+  const reopened = await ja.eval(`document.querySelector('#note-dialog textarea').value`);
+  await ja.eval(`(()=>{const t=document.querySelector('#note-dialog textarea');t.value='Discard me';document.querySelector('#note-dialog button[value=cancel]').click();return true;})()`);
+  await sleep(300);
+  const afterCancel = await ja.eval(serverNote);
+  await ja.eval(`document.querySelector('${noteSel}').click();true`);
+  await ja.eval(`(()=>{const t=document.querySelector('#note-dialog textarea');t.value='  ';t.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));return true;})()`);
+  await ja.waitFor(`!document.querySelector('#note-dialog').open && document.querySelector('#sync').textContent.startsWith('All changes saved') && !document.querySelector('${noteSel}').classList.contains('has')`, 'note cleared');
+  step('notes', { team: noteTeam, saved: noteSaved, reopened, afterCancel, afterClear: await ja.eval(serverNote) });
 
   // Edit a robot game score and confirm it reaches the server.
   await ja.go(`${base}/#/t/${slug}/robot`);
