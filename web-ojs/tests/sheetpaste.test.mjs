@@ -55,3 +55,24 @@ test('recognizes OJS-style and short headers', () => {
   const short = S.parseTsv('#\t1\t2\t3\n101\t5\t6\t7');
   assert.deepEqual(S.guessRoles(short, [...teams.keys()]).roles, ['team', 'RG1', 'RG2', 'RG3']);
 });
+
+test('reads a judging schedule with one row per team, columns in any order', () => {
+  const text = 'Time\tTeam #\tTeam Name\tRoom\n9:00\t101\tAlpha\tRoom 3A\n9:30\t303\tCharlie\tRoom 3A\n9:00\t202\tBravo\tRoom 1\n10:00\t999\tNobody\tRoom 1\n9:45\t101\tAlpha\tRoom 1\n';
+  const r = S.parseSchedule(text, [...teams.keys()]);
+  assert.equal(r.layout, 'rows');
+  assert.deepEqual(r.entries, [{ team: 101, room: 'Room 3A', slot: '9:00' }, { team: 303, room: 'Room 3A', slot: '9:30' }, { team: 202, room: 'Room 1', slot: '9:00' }]);
+  assert.deepEqual(r.problems, ['Row 5: team 999 is not in this tournament', 'Row 6: team 101 is listed more than once']);
+});
+
+test('reads a judging schedule laid out as a grid of rooms and times', () => {
+  const text = 'Time\tRoom 1\tRoom 2\n9:00 AM\t101 Alpha\t202\n9:40 AM\t303\t\n';
+  const r = S.parseSchedule(text, [...teams.keys()]);
+  assert.equal(r.layout, 'grid');
+  assert.deepEqual(r.entries, [{ team: 101, room: 'Room 1', slot: '9:00 AM' }, { team: 202, room: 'Room 2', slot: '9:00 AM' }, { team: 303, room: 'Room 1', slot: '9:40 AM' }]);
+  assert.deepEqual(r.problems, []);
+});
+
+test('sorts schedule times through the afternoon', () => {
+  const order = ['1:10', '9:00', '12:40', '10:10 AM', '2:00 PM', '', '15:30', '12:15 PM', '8:45'].sort((a, b) => S.timeKey(a) - S.timeKey(b));
+  assert.deepEqual(order, ['8:45', '9:00', '10:10 AM', '12:15 PM', '12:40', '1:10', '2:00 PM', '15:30', '']);
+});

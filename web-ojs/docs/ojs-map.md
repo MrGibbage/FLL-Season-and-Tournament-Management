@@ -109,6 +109,43 @@ directly. Excel export stays as a backup and offline fallback.
    calibration differences. The Pods tab stays, and it is low priority.
 4. **Robot game rounds:** assumed to be 3, as in the workbook.
 
+## Judging rooms (built 2026-12-06)
+
+Decided with Skip on 2026-12-06:
+
+- **Rooms are not pods.** The Judge Advisor names rooms and gives each team a room and a
+  time on the **Judging Rooms** tab, usually by pasting the judging schedule. The paste can
+  be one row per team (room, time and team # columns, in any order) or a grid with rooms
+  across the top and times down the side (`SheetPaste.parseSchedule`). Each team can also be
+  edited in place. Rooms are stored on the team (`teams.room`, `teams.slot`).
+- **One shared judge PIN, then pick a room.** The judge's session remembers the room
+  (`sessions.room`, and the label becomes "Judge (Room 3A)" in the activity log). The server
+  then sends that judge only the room's teams and entries, and refuses writes for other
+  teams (403). This guards against mistakes, not against a judge who picks another room on
+  purpose; the PIN is shared.
+- **Judges see only their room.** There are no rankings, no other rooms and no other tabs.
+  The Judge Advisor's **Open** button shows a room exactly as its judges see it.
+- **Large buttons with the rubric's own wording** for levels 1-3 (`web/rubric.js`,
+  transcribed from the season's rubric PDF; replace it each season). Level 4 asks for the
+  required "How has the team exceeded?" comment (`IPX0`-`IPX9`, `RDX0`-`RDX9`).
+- **No forced order.** Teams present in any order, so the sticky jump bar reaches every
+  rubric group, the feedback page and the award candidates from anywhere. Each button shows
+  whether that group is untouched, partly done or done.
+- The Judging Session Feedback page is stored too: "Great job" and "Think about" for Core
+  Values, IP and RD (`CVG`/`CVT`, `IPG`/`IPT`, `RDG`/`RDT`), and the Breakthrough, Rising
+  All-Star and Motivate candidate ticks (`CANDB`, `CANDR`, `CANDM`). `IPC`/`RDC` (the older
+  area comments) stay on the Judge Advisor's IP and RD grids.
+
+Notes:
+
+- An exceeds comment is kept if the score is later lowered from 4, so a mis-tap does not
+  lose typed text. Anything that exports comments should use `IPX`/`RDX` only where the score is 4.
+- With no rooms set up, a judge can choose **Score all teams**, which is the old behaviour.
+- Scores imported from an Excel OJS have no exceeds comments, so imported 4s show as
+  "comments needed" in the room summary.
+- Changing rooms is refused while this device has unsent changes. A queued edit for a team
+  that has since moved out of the judge's room is dropped with a message instead of retried.
+
 ## Testing and training
 
 These replace the workbook's "Enter Random Scores" and "Clear all scores" macros
@@ -143,8 +180,8 @@ without a connection:
   of hanging.
 - **"All changes saved · ready offline"** in the header appears only when both the site and
   the tournament data are on the device. That is the cue that it is safe to leave the Wi-Fi.
-- **Still needs a connection:** signing in, the Activity tab, admin pages, and seeing other
-  rooms' scores.
+- **Still needs a connection:** signing in, picking a judging room, setting the judging
+  schedule, the Activity tab, and admin pages.
 - **Same score edited on two devices while offline:** the first to reconnect wins. The other
   device is told its entry was not saved and is shown the value that was.
 

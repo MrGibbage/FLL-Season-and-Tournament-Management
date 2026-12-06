@@ -194,7 +194,56 @@ class ServerTest(unittest.TestCase):
         conn = self.app.connect()
         columns = {r["name"] for r in conn.execute("pragma table_info(tournaments)")}
         self.assertTrue({"generation", "practice"} <= columns)
+        self.assertTrue({"room", "slot"} <= {r["name"] for r in conn.execute("pragma table_info(teams)")})
         self.app.db = conn
+
+    def schedule(self, c, entries, replace=False):
+        return c.put(f"/api/t/{self.slug}/schedule", headers=H, json={"entries": entries, "replace": replace})
+
+    def test_schedule_and_rooms(self):
+        ja, _ = self.login("111111")
+        judge, _ = self.login("222222")
+        self.assertEqual(self.schedule(judge, [{"team": 101, "room": "Room A", "slot": "9:00"}]).status_code, 403)
+        self.assertEqual(self.schedule(ja, [{"team": 999, "room": "Room A"}]).status_code, 400)
+        self.assertEqual(self.schedule(ja, [{"team": 101, "room": "Room A", "slot": "9:00"}, {"team": 101, "room": "Room B"}]).status_code, 400)
+        before = ja.get(f"/api/t/{self.slug}/changes?since=0").json()["meta_rev"]
+        self.assertEqual(self.schedule(ja, [{"team": 101, "room": " Room A ", "slot": "9:00"}, {"team": 202, "room": "Room B", "slot": "9:30"}]).status_code, 200)
+        self.assertGreater(ja.get(f"/api/t/{self.slug}/changes?since=0").json()["meta_rev"], before)
+        rooms = judge.get(f"/api/t/{self.slug}/rooms").json()
+        self.assertEqual(rooms, [{"room": "Room A", "teams": [{"number": 101, "name": "Alpha", "slot": "9:00"}]},
+                                 {"room": "Room B", "teams": [{"number": 202, "name": "Bravo", "slot": "9:30"}]}])
+        # replace=True takes unlisted teams out of their rooms.
+        self.assertEqual(self.schedule(ja, [{"team": 101, "room": "Room A", "slot": "9:00"}], replace=True).status_code, 200)
+        self.assertEqual([r["room"] for r in judge.get(f"/api/t/{self.slug}/rooms").json()], ["Room A"])
+
+    def test_judge_room_limits_view_and_writes(self):
+        ja, _ = self.login("111111")
+        self.schedule(ja, [{"team": 101, "room": "Room A", "slot": "9:00"}, {"team": 202, "room": "Room B", "slot": "9:30"}])
+        self.put(ja, {"team": 202, "field": "IP0", "value": 2})
+        judge, _ = self.login("222222")
+        self.assertEqual(judge.put(f"/api/t/{self.slug}/myroom", headers=H, json={"room": "Nowhere"}).status_code, 404)
+        self.assertEqual(ja.put(f"/api/t/{self.slug}/myroom", headers=H, json={"room": "Room A"}).status_code, 403)
+        r = judge.put(f"/api/t/{self.slug}/myroom", headers=H, json={"room": "Room A"})
+        self.assertEqual(r.json(), {"role": "judge", "slug": self.slug, "label": "Judge (Room A)", "room": "Room A"})
+        self.assertEqual(judge.get("/api/me").json()["room"], "Room A")
+        state = judge.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual([t["number"] for t in state["teams"]], [101])
+        self.assertEqual(state["cells"], {"101|RG1": 200})  # Room B's entries are not sent
+        self.assertEqual(judge.get(f"/api/t/{self.slug}/changes?since=0").json()["cells"], [{"team": 101, "field": "RG1", "value": 200, "rev": 1}])
+        self.assertEqual(self.put(judge, {"team": 202, "field": "IP1", "value": 3}).status_code, 403)
+        self.assertEqual(self.put(judge, {"team": 101, "field": "IP1", "value": 3}).status_code, 200)
+        audit = ja.get(f"/api/t/{self.slug}/audit").json()
+        self.assertEqual(audit[0]["actor"], "Judge (Room A)")
+        # The Judge Advisor still sees everything.
+        self.assertEqual(len(ja.get(f"/api/t/{self.slug}/state").json()["teams"]), 2)
+
+    def test_feedback_fields(self):
+        judge, _ = self.login("222222")
+        good = [("IPX3", "Interviewed three experts"), ("RDX9", "Great energy"), ("CVG", "Teamwork"), ("RDT", "Try sensors"), ("CANDB", "Yes"), ("CANDM", None)]
+        for field, value in good:
+            self.assertEqual(self.put(judge, {"team": 101, "field": field, "value": value}).status_code, 200, field)
+        for field, value in [("CANDR", "No"), ("CANDR", 1), ("IPX0", "x" * 1001), ("IPXA", "hi")]:
+            self.assertIn(self.put(judge, {"team": 101, "field": field, "value": value}).status_code, (400, 403, 422), field)
 
     def test_duplicate_import_and_delete(self):
         body = {"config": CONFIG, "teams": TEAMS, "ja_pin": "111111", "judge_pin": "222222"}

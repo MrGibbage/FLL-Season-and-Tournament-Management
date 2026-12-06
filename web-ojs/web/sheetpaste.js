@@ -93,7 +93,68 @@
     return out;
   }
 
-  const api = { parseTsv, whole, ROLES, guessRoles, plan };
+  const TIME = /^\d{1,2}[:.]\d{2}(\s*[ap]\.?m\.?)?$/i;
+  /** A judging schedule pasted from a spreadsheet. Two layouts are understood:
+      one row per team (room, time and team # columns in any order, header row optional), or
+      a grid with room names across the top, times down the side and team numbers in the cells.
+      Returns { layout, entries: [{ team, room, slot }], problems: [message] }. */
+  function parseSchedule(text, teamNumbers) {
+    const known = new Set(teamNumbers);
+    const rows = parseTsv(text).map(r => r.map(c => String(c ?? '').trim())).filter(r => r.some(Boolean));
+    const lead = c => { const m = /^#?\s*(\d{1,6})\b/.exec(c); return m ? Number(m[1]) : null; };
+    const numeric = c => /^#?\s*\d+$/.test(c);
+    const width = Math.max(0, ...rows.map(r => r.length));
+    const cols = [...Array(width).keys()];
+    const col = j => rows.map(r => r[j] ?? '');
+    const share = (j, test) => { const f = col(j).filter(Boolean); return f.length ? f.filter(test).length / f.length : 0; };
+    const entries = [], problems = [], seen = new Set();
+    const add = (team, room, slot, where) => {
+      if (!known.has(team)) { problems.push(`${where}: team ${team} is not in this tournament`); return; }
+      if (seen.has(team)) { problems.push(`${where}: team ${team} is listed more than once`); return; }
+      if (!room) { problems.push(`${where}: team ${team} has no room`); return; }
+      seen.add(team);
+      entries.push({ team, room, slot });
+    };
+    // Team numbers in more than one column means a grid; in exactly one, that column is Team #.
+    const teamCols = cols.filter(j => share(j, c => known.has(lead(c))) >= 0.5);
+    const teamCol = teamCols.length === 1 ? teamCols[0] : undefined;
+    if (teamCol !== undefined) {
+      const others = cols.filter(j => j !== teamCol);
+      const timeCol = others.find(j => share(j, c => TIME.test(c)) >= 0.5);
+      // Of the remaining text columns, rooms repeat down theirs; team names do not.
+      const distinct = j => new Set(col(j).filter(Boolean)).size;
+      const roomCol = others.filter(j => j !== timeCol && share(j, c => !numeric(c)) >= 0.5).sort((a, b) => distinct(a) - distinct(b))[0];
+      rows.forEach((r, i) => {
+        const cell = r[teamCol] ?? '';
+        if (!numeric(cell)) return; // a header row
+        add(lead(cell), roomCol === undefined ? '' : r[roomCol] ?? '', timeCol === undefined ? '' : r[timeCol] ?? '', `Row ${i + 1}`);
+      });
+      return { layout: 'rows', entries, problems };
+    }
+    const header = rows[0] || [];
+    rows.slice(1).forEach((r, i) => {
+      const t = r.findIndex(c => TIME.test(c));
+      r.forEach((c, j) => {
+        if (j === t || !c) return;
+        const team = lead(c);
+        if (team !== null) add(team, header[j] || '', t >= 0 ? r[t] : '', `Row ${i + 2}`);
+      });
+    });
+    return { layout: 'grid', entries, problems };
+  }
+
+  /** Minutes after midnight for sorting schedule times. 24-hour times are taken as written;
+      without am/pm, 1:00-6:59 are afternoon (judging runs through the day, not the night). */
+  function timeKey(slot) {
+    const m = /(\d{1,2})[:.](\d{2})\s*([ap])?/i.exec(String(slot ?? ''));
+    if (!m) return Infinity;
+    let h = Number(m[1]);
+    if (m[3]) h = (h % 12) + (m[3].toLowerCase() === 'p' ? 12 : 0);
+    else if (h >= 1 && h < 7) h += 12;
+    return h * 60 + Number(m[2]);
+  }
+
+  const api = { parseTsv, whole, ROLES, guessRoles, plan, parseSchedule, timeKey };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.SheetPaste = Object.freeze(api);
 })(typeof window !== 'undefined' ? window : globalThis);

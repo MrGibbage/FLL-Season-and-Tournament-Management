@@ -37,7 +37,13 @@
     if ((m = /^GP(\d)$/.exec(field))) return 'GP ' + m[1];
     if ((m = /^IP(\d)$/.exec(field))) return 'IP: ' + C.IP[+m[1]];
     if ((m = /^RD(\d)$/.exec(field))) return 'RD: ' + C.RD[+m[1]];
-    return { AWARD: 'Award', ADV: 'Advance?', NOTE: 'Notes', IPC: 'IP comments', RDC: 'RD comments', TEAM_NAME: 'Team name', DUAL_EMCEE: 'Two emcees', IMPORT: 'Import', PRACTICE_RANDOM: 'Random practice scores', CLEARED: 'Cleared all entries' }[field] || field;
+    if ((m = /^(IP|RD)X(\d)$/.exec(field))) return `${m[1]} exceeded: ${C[m[1]][+m[2]]}`;
+    return {
+      AWARD: 'Award', ADV: 'Advance?', NOTE: 'Notes', IPC: 'IP comments', RDC: 'RD comments', TEAM_NAME: 'Team name', DUAL_EMCEE: 'Two emcees', IMPORT: 'Import',
+      PRACTICE_RANDOM: 'Random practice scores', CLEARED: 'Cleared all entries', SCHEDULE: 'Judging room and time',
+      CVG: 'Core Values: great job', CVT: 'Core Values: think about', IPG: 'IP: great job', IPT: 'IP: think about', RDG: 'RD: great job', RDT: 'RD: think about',
+      CANDB: 'Breakthrough candidate', CANDR: 'Rising All-Star candidate', CANDM: 'Motivate candidate',
+    }[field] || field;
   }
   /** Client-side copy of the server's rules, so mistakes show at once. */
   function checkInput(field, raw, config, division) {
@@ -52,6 +58,7 @@
     }
     if (field === 'AWARD') return C.awardLabels(config, division).includes(text) ? { ok: true, value: text } : { ok: false, msg: 'That award is not allocated here.' };
     if (field === 'ADV') return C.ADVANCE.includes(text) ? { ok: true, value: text } : { ok: false, msg: 'Advance must be Yes, No or Alt.' };
+    if (/^CAND/.test(field)) return text === 'Yes' ? { ok: true, value: text } : { ok: false, msg: 'Tick the box or leave it blank.' };
     return { ok: true, value: text };
   }
 
@@ -249,9 +256,11 @@
 
   // ------------------------------------------------------------ live tournament
   const TABS = [
-    ['results', 'Results & Rankings', 'ja'], ['robot', 'Robot Game', 'ja'], ['ip', 'Innovation Project', 'all'], ['rd', 'Robot Design', 'all'],
-    ['cv', 'Core Values', 'ja'], ['teams', 'Teams', 'ja'], ['pods', 'Pods', 'ja'], ['ceremony', 'Ceremony', 'ja'], ['activity', 'Activity', 'ja'], ['practice', 'Testing & Training', 'ja'],
+    ['results', 'Results & Rankings', 'ja'], ['robot', 'Robot Game', 'ja'], ['ip', 'Innovation Project', 'ja'], ['rd', 'Robot Design', 'ja'],
+    ['cv', 'Core Values', 'ja'], ['rooms', 'Judging Rooms', 'ja'], ['teams', 'Teams', 'ja'], ['pods', 'Pods', 'ja'], ['ceremony', 'Ceremony', 'ja'], ['activity', 'Activity', 'ja'],
+    ['practice', 'Testing & Training', 'ja'], ['room', 'Judging', 'judge'],
   ];
+  const RUBRIC = window.OjsRubric;
 
   class Live {
     constructor(slug) {
@@ -264,6 +273,8 @@
       for (const p of JSON.parse(localStorage.getItem(this.storeKey) || '[]')) this.pending.set(p.team + '|' + p.field, { ...p, seq: ++this.seq });
     }
     get isJa() { return session.role !== 'judge'; }
+    /** Judges get only their room. The Judge Advisor also opens a room's view from Judging Rooms (no tab of its own). */
+    navTabs() { return TABS.filter(t => (this.isJa ? t[2] === 'ja' : t[2] === 'judge')); }
     async load() {
       try {
         this.state = await api('GET', `/api/t/${this.slug}/state`);
@@ -313,16 +324,16 @@
     compute() { return C.computeAll(this.merged()); }
     rows() { return (this.compute().find(d => d.division === this.division) || { rows: [] }).rows; }
 
-    edit(team, field, value) { this.editMany([{ team, field, value }]); }
-    /** Queue several edits at once (pastes): one render and one save. */
-    editMany(changes) {
+    edit(team, field, value, quiet = false) { this.editMany([{ team, field, value }], quiet); }
+    /** Queue several edits at once (pastes): one render and one save. quiet: no redraw now (flush redraws after saving). */
+    editMany(changes, quiet = false) {
       for (const { team, field, value } of changes) {
         const key = team + '|' + field;
         if (value === (this.state.cells[key] ?? null)) this.pending.delete(key);
         else this.pending.set(key, { team, field, value, base_rev: this.state.revs[key] ?? 0, gen: this.state.tournament.generation, seq: ++this.seq });
       }
       this.persist();
-      this.render();
+      if (!quiet) this.render();
       this.flush();
     }
 
@@ -357,12 +368,12 @@
           this.settle(batch, await api('PUT', `/api/t/${this.slug}/cells`, { generation, changes: batch.map(wire) }));
         } catch (e) {
           if (e.status === 409) { await this.reloadState(); return; } // cleared meanwhile: reload drops the stale edits
-          if (e.status !== 400 && e.status !== 422) throw e;
-          // One bad value rejects the whole batch; send the rest one at a time.
+          if (![400, 403, 422].includes(e.status)) throw e;
+          // One bad value rejects the whole batch; send the rest one at a time. 403: e.g. the team was moved out of this judge's room.
           for (const p of batch) {
             try { this.settle([p], await api('PUT', `/api/t/${this.slug}/cells`, { generation, changes: [wire(p)] })); }
             catch (e2) {
-              if (e2.status !== 400 && e2.status !== 422) throw e2;
+              if (![400, 403, 422].includes(e2.status)) throw e2;
               toast(`Team ${p.team}, ${fieldLabel(p.field)}: ${e2.message} The value was not saved.`, true);
               this.pending.delete(p.team + '|' + p.field);
             }
@@ -402,8 +413,8 @@
 
     // -------------------------------------------------------- rendering
     show(tab) {
-      const allowed = TABS.filter(t => t[2] === 'all' || this.isJa);
-      this.tab = allowed.some(t => t[0] === tab) ? tab : allowed[0][0];
+      const allowed = this.navTabs();
+      this.tab = allowed.some(t => t[0] === tab) || (this.isJa && tab === 'room') ? tab : allowed[0][0];
       header(this.state.tournament.name);
       this.setStatus(this.status !== 'offline' && this.pending.size ? 'busy' : this.status);
       main.onchange = ev => this.onChange(ev);
@@ -422,11 +433,11 @@
       const a = document.activeElement;
       const focus = a?.dataset?.key || (a?.id && main.contains(a)) ? { selector: a.dataset.key ? `[data-key="${a.dataset.key}"]` : '#' + a.id, value: a.value, typing: a.value !== a.defaultValue, start: a.selectionStart, end: a.selectionEnd } : null;
       const scroll = $('.grid-wrap')?.scrollTop;
-      const allowed = TABS.filter(t => t[2] === 'all' || this.isJa);
-      const divs = this.divisionList.length > 1 ? `<div class="divs">${this.divisionList.map(d => `<button class="${d === this.division ? '' : 'secondary'}" data-division="${d}">Division ${d.slice(1)}</button>`).join('')}</div>` : '';
+      const allowed = this.navTabs();
+      const divs = this.divisionList.length > 1 && !['room', 'rooms'].includes(this.tab) ? `<div class="divs">${this.divisionList.map(d => `<button class="${d === this.division ? '' : 'secondary'}" data-division="${d}">Division ${d.slice(1)}</button>`).join('')}</div>` : '';
       const practice = this.state.tournament.practice ? `<div class="notice warn"><b>Practice data.</b> Random scores were added for testing and training. ${this.isJa ? 'Clear everything on the <a href="#/t/' + encodeURIComponent(this.slug) + '/practice">Testing &amp; Training</a> tab' : 'Ask the Judge Advisor to clear them'} before tournament day.</div>` : '';
       const body = practice + this['tab_' + this.tab]();
-      main.innerHTML = `<nav class="tabs">${allowed.map(([id, label]) => `<a href="#/t/${encodeURIComponent(this.slug)}/${id}" class="${id === this.tab ? 'on' : ''}">${label}</a>`).join('')}${divs}</nav>${body}`;
+      main.innerHTML = `<nav class="tabs">${allowed.map(([id, label]) => `<a href="#/t/${encodeURIComponent(this.slug)}/${id}" class="${id === this.tab || (id === 'rooms' && this.tab === 'room') ? 'on' : ''}">${label}</a>`).join('')}${divs}</nav>${body}`;
       $('#sheet-panel')?.addEventListener('toggle', e => { this.sheet.open = e.target.open; });
       if (scroll !== undefined && !full) $('.grid-wrap') && ($('.grid-wrap').scrollTop = scroll);
       if (focus) {
@@ -483,13 +494,16 @@
       if (el.id === 'sheet-overwrite') { this.sheet.overwrite = el.checked; this.render(); return; }
       if (el.id === 'sheet-text') return; // handled on input
       if (el.dataset.rename) { this.saveRename(el); return; }
+      if (el.dataset.schedTeam) { this.saveSlot(Number(el.dataset.schedTeam)); return; }
+      if (el.id === 'sched-replace') { this.sched.replace = el.checked; return; }
       if (!el.dataset.key) return;
       const [team, field] = el.dataset.key.split('|');
       const division = this.state.teams.find(t => t.number === Number(team))?.division || '';
-      const r = checkInput(field, el.value, this.state.tournament.config, division);
+      const raw = el.type === 'checkbox' ? (el.checked ? 'Yes' : '') : el.value;
+      const r = checkInput(field, raw, this.state.tournament.config, division);
       if (!r.ok) { el.classList.add('invalid'); el.title = r.msg; toast(`Team ${team}, ${fieldLabel(field)}: ${r.msg}`, true); return; }
       el.classList.remove('invalid'); el.title = '';
-      this.edit(Number(team), field, r.value);
+      this.edit(Number(team), field, r.value, el.tagName === 'TEXTAREA');
     }
     saveRename(el) {
       const number = Number(el.dataset.rename), name = el.value.trim(), team = this.state.teams.find(t => t.number === number);
@@ -543,6 +557,7 @@
       if (problems.length) toast(`${problems.length} not pasted (not valid here): ${problems.slice(0, 4).join('; ')}${problems.length > 4 ? '…' : ''}`, true);
     }
     onInput(ev) {
+      if (ev.target.id === 'sched-text') { this.schedText(ev.target.value); this.render(); return; }
       if (ev.target.id !== 'sheet-text') return;
       this.sheetText(ev.target.value);
       this.sheet.open = true;
@@ -611,6 +626,27 @@
       if (ev.target.closest('[data-refresh]')) { this.render(true); return; }
       const sheetButton = ev.target.closest('button[data-sheet]');
       if (sheetButton) { if (sheetButton.dataset.sheet === 'apply') this.sheetApply(); else { this.sheetText(''); this.render(); } return; }
+      const score = ev.target.closest('button[data-score]');
+      if (score) {
+        const [team, field] = score.dataset.score.split('|'), level = Number(score.dataset.level);
+        this.edit(Number(team), field, this.value(score.dataset.score) === level ? null : level); // tapping the lit level again clears it
+        return;
+      }
+      const jump = ev.target.closest('[data-jump]');
+      if (jump) { document.getElementById(jump.dataset.jump)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+      const pickTeam = ev.target.closest('[data-room-team]');
+      if (pickTeam) { this.roomTeam = Number(pickTeam.dataset.roomTeam); this.render(); $('#team-sheet')?.scrollIntoView({ block: 'nearest' }); return; }
+      if (ev.target.closest('[data-change-room]')) {
+        if (this.pending.size) { toast('Wait until your changes are saved before changing rooms.', true); return; }
+        this.pickingRoom = true; this.roomList = undefined; this.render(true); return;
+      }
+      if (ev.target.closest('[data-cancel-pick]')) { this.pickingRoom = false; this.render(true); return; }
+      const pickRoom = ev.target.closest('[data-pick-room]');
+      if (pickRoom) { this.pickRoom(pickRoom.dataset.pickRoom || null); return; }
+      const openRoom = ev.target.closest('[data-open-room]');
+      if (openRoom) { this.jaRoom = openRoom.dataset.openRoom; this.roomTeam = null; location.hash = `#/t/${encodeURIComponent(this.slug)}/room`; return; }
+      const sched = ev.target.closest('button[data-sched]');
+      if (sched) { if (sched.dataset.sched === 'apply') this.schedApply(sched); else { this.schedText(''); this.render(); } return; }
       const note = ev.target.closest('button[data-note]');
       if (note) { this.openNote(Number(note.dataset.note)); return; }
       const practice = ev.target.closest('button[data-practice]');
@@ -675,6 +711,177 @@
         ${this.teamRows().map(r => `<tr><td class="num">${r.team.number}</td><td class="name">${esc(r.team.name)}</td><td class="num">${cvSum(r.ip, C.IP)}</td><td class="num">${cvSum(r.rd, C.RD)}</td>
           ${C.ROUNDS.map(i => `<td>${this.input(r.team, 'GP' + i)}</td>`).join('')}<td class="num">${r.gpTotal}</td><td class="num strong">${r.cvScore}</td><td class="num">${r.cvRank}</td></tr>`).join('')}
         </tbody></table></div><p class="muted">Core Values combines the (CV) criteria from Innovation Project and Robot Design with the Gracious Professionalism scores from the robot game (0, 2, 3 or 4 per round).</p>`;
+    }
+    // -------------------------------------------------------- judging rooms
+    /** A room's teams in schedule order (room null: every team, for a tournament with no rooms set up). */
+    roomTeams(room) {
+      return this.state.teams.filter(t => room == null || t.room === room)
+        .sort((a, b) => SheetPaste.timeKey(a.slot) - SheetPaste.timeKey(b.slot) || a.number - b.number);
+    }
+    progress(number) {
+      const v = f => this.value(number + '|' + f);
+      let scored = 0, exceedsMissing = 0;
+      for (const area of ['IP', 'RD']) for (let i = 0; i < 10; i++) {
+        const s = v(area + i);
+        if (s !== null && s !== undefined) scored++;
+        if (s === 4 && !v(area + 'X' + i)) exceedsMissing++;
+      }
+      const feedback = RUBRIC.FEEDBACK.flatMap(([k]) => [k + 'G', k + 'T']).filter(f => v(f)).length;
+      return { scored, exceedsMissing, feedback, done: scored === 20 && !exceedsMissing };
+    }
+    tab_room() {
+      if (!this.isJa) {
+        const roomGone = session.room != null && !this.state.teams.length; // the Judge Advisor renamed or emptied it
+        const noRoomsSetUp = Array.isArray(this.roomList) && !this.roomList.length;
+        if (this.pickingRoom || roomGone || (session.room == null && !noRoomsSetUp)) return this.roomPicker(roomGone);
+      }
+      const room = this.isJa ? this.jaRoom ?? null : session.room ?? null;
+      const teams = this.roomTeams(room);
+      if (!teams.length) return `<div class="card">No teams are in ${esc(room ?? 'this tournament')}. <a href="#/t/${encodeURIComponent(this.slug)}/rooms">Back to Judging Rooms</a></div>`;
+      if (!teams.some(t => t.number === this.roomTeam)) this.roomTeam = (teams.find(t => !this.progress(t.number).done) || teams[0]).number;
+      const head = `<div class="room-head"><div><h1>${esc(room ?? 'All teams')}</h1>
+          <span class="muted">${teams.length} team${teams.length === 1 ? '' : 's'}${room == null ? ' · no judging rooms are set up' : ''}</span></div>
+        ${this.isJa ? `<a href="#/t/${encodeURIComponent(this.slug)}/rooms">Back to Judging Rooms</a>` : room != null ? '<button class="secondary" data-change-room>Change room</button>' : ''}</div>`;
+      const chips = `<div class="room-teams">${teams.map(t => {
+        const p = this.progress(t.number);
+        return `<button type="button" class="team-chip${t.number === this.roomTeam ? ' on' : ''}${p.done ? ' done' : ''}" data-room-team="${t.number}">
+          <span class="slot">${esc(t.slot || '—')}</span><span><b>${t.number}</b> ${esc(t.name)}</span>
+          <span class="prog">${p.done ? '✓ scored' : p.scored + ' of 20'}${p.exceedsMissing ? ` · ${p.exceedsMissing} comment${p.exceedsMissing === 1 ? '' : 's'} needed` : ''}</span></button>`;
+      }).join('')}</div>`;
+      return head + chips + this.teamSheet(teams.find(t => t.number === this.roomTeam));
+    }
+    roomPicker(roomGone) {
+      if (this.roomList === undefined) this.loadRooms();
+      if (this.roomList === undefined || this.roomList === 'loading') return '<div class="card narrow"><p class="muted">Loading judging rooms…</p></div>';
+      if (this.roomList === 'error') return `<div class="card narrow"><h1>Pick your judging room</h1><p>Picking a room needs a connection. Once you have picked it, this device keeps working offline.</p><button data-change-room>Try again</button></div>`;
+      const cancel = this.pickingRoom && session.room != null && !roomGone ? '<button class="secondary" data-cancel-pick>Cancel</button>' : '';
+      return `<div class="card narrow wide-ish"><h1>Pick your judging room</h1>
+        ${roomGone ? `<div class="notice warn">The Judge Advisor changed the judging rooms, and ${esc(session.room)} has no teams now. Pick your room again.</div>` : ''}
+        <div class="room-list">${this.roomList.map(r => {
+          const list = [...r.teams].sort((a, b) => SheetPaste.timeKey(a.slot) - SheetPaste.timeKey(b.slot) || a.number - b.number);
+          return `<button type="button" class="room-pick" data-pick-room="${esc(r.room)}"><b>${esc(r.room)}</b>
+          <span class="muted">${list.length} team${list.length === 1 ? '' : 's'}${list[0]?.slot ? ' · from ' + esc(list[0].slot) : ''}</span>
+          <span class="muted small">${list.map(t => t.number).join(', ')}</span></button>`;
+        }).join('')}</div>
+        ${this.roomList.length ? '' : '<p>No judging rooms are set up yet. <button data-pick-room="">Score all teams</button></p>'}
+        ${cancel}</div>`;
+    }
+    async loadRooms() {
+      this.roomList = 'loading';
+      try { this.roomList = await api('GET', `/api/t/${this.slug}/rooms`); } catch (e) { if (e.status === 401) return this.handleError(e); this.roomList = 'error'; }
+      this.render(true);
+    }
+    async pickRoom(room) {
+      try {
+        session = await api('PUT', `/api/t/${this.slug}/myroom`, { room });
+        saved.set(SESSION_KEY, session);
+        header(this.state.tournament.name);
+        this.pickingRoom = false; this.roomTeam = null;
+        await this.reloadState();
+        this.render(true);
+        window.scrollTo(0, 0);
+      } catch (e) { toast(offlineError(e) ? 'Picking a room needs a connection.' : e.message, true); }
+    }
+    teamSheet(team) {
+      const n = team.number, p = this.progress(n);
+      const groupState = (area, g) => {
+        const vals = [0, 1].map(k => this.value(`${n}|${area}${g * 2 + k}`));
+        const needs = [0, 1].some(k => vals[k] === 4 && !this.value(`${n}|${area}X${g * 2 + k}`));
+        return vals.every(v => v !== null && v !== undefined) && !needs ? 'done' : vals.some(v => v !== null && v !== undefined) ? 'part' : '';
+      };
+      const fbDone = k => this.value(`${n}|${k}G`) || this.value(`${n}|${k}T`);
+      const jump = `<nav class="jump" aria-label="Jump to a rubric section"><span class="jump-team" title="${esc(team.name)}">${n}</span>
+        ${['IP', 'RD'].map(area => `<span class="jump-area ${area}">${area}</span>${RUBRIC[area].groups.map(([g], gi) => `<button type="button" class="jump-btn ${groupState(area, gi)}" data-jump="${area}-${gi}">${g}</button>`).join('')}`).join('')}
+        <button type="button" class="jump-btn ${RUBRIC.FEEDBACK.some(([k]) => fbDone(k)) ? 'done' : ''}" data-jump="feedback">Feedback</button>
+        <button type="button" class="jump-btn" data-jump="candidates">Awards</button></nav>`;
+      return `<div id="team-sheet"><h2 class="team-title">${n} ${esc(team.name)}${team.slot ? ` <span class="muted">${esc(team.slot)}</span>` : ''}</h2>
+        ${jump}${this.rubricArea(n, 'IP')}${this.rubricArea(n, 'RD')}${this.feedbackArea(n)}${this.candidateArea(n)}
+        <p class="muted">${p.scored} of 20 rubric scores entered. Every tap saves at once, on every device in this room; tap a lit score again to clear it.</p></div>`;
+    }
+    rubricArea(n, area) {
+      const R = RUBRIC[area], vals = C[area].map((_, i) => this.value(`${n}|${area}${i}`));
+      const total = vals.reduce((s, v) => s + (Number(v) || 0), 0), scored = vals.filter(v => v !== null && v !== undefined).length;
+      const criterion = i => {
+        const key = `${n}|${area}${i}`, v = vals[i], cv = C[area][i].includes('(CV)');
+        const xKey = `${n}|${area}X${i}`, x = this.value(xKey) ?? '';
+        const levels = [1, 2, 3, 4].map(l => `<button type="button" class="level${v === l ? ' on' : ''}${v === l && this.pending.has(key) ? ' pending' : ''}" data-score="${key}" data-level="${l}" aria-pressed="${v === l}">
+          <span class="lnum">${l} <span class="lname">${RUBRIC.LEVELS[l - 1]}</span></span><span class="ltext">${l < 4 ? esc(R.criteria[i][l - 1]) : 'How has the team exceeded? Add a comment.'}</span></button>`).join('');
+        return `<div class="crit${v === null || v === undefined ? ' blank' : ''}">
+          <div class="crit-name">${esc(short(C[area][i]).split(' - ')[1])}${cv ? ' <span class="cv" title="Also counts toward Core Values">Core Values</span>' : ''}${v === 0 ? ' <span class="muted">(0 entered by the Judge Advisor)</span>' : ''}</div>
+          <div class="levels">${levels}</div>
+          ${v === 4 ? `<label class="exceeds">How has the team exceeded? <span class="${x ? 'muted' : 'req'}">(required)</span>
+            <textarea data-key="${xKey}" data-field="${area}X${i}" rows="2" maxlength="1000" class="${x ? '' : 'missing'}${this.pending.has(xKey) ? ' pending' : ''}">${esc(x)}</textarea></label>` : ''}</div>`;
+      };
+      return `<section class="rubric-area ${area}"><h3>${R.title} <span class="muted">${total} points · ${scored} of 10 scored</span></h3><p class="muted">${R.intro}</p>
+        ${R.groups.map(([g, text], gi) => `<div class="rgroup" id="${area}-${gi}"><div class="rgroup-head"><b>${g.toUpperCase()}</b> – ${esc(text)}</div>${criterion(gi * 2)}${criterion(gi * 2 + 1)}</div>`).join('')}</section>`;
+    }
+    feedbackArea(n) {
+      const box = (f, label) => `<label>${label}<textarea data-key="${n}|${f}" data-field="${f}" rows="3" maxlength="4000" class="${this.pending.has(n + '|' + f) ? 'pending' : ''}">${esc(this.value(n + '|' + f) ?? '')}</textarea></label>`;
+      return `<section class="rubric-area FB" id="feedback"><h3>Judging Session Feedback</h3><p class="muted">Written feedback for the team, returned with the rubrics.</p>
+        ${RUBRIC.FEEDBACK.map(([k, title, q]) => `<div class="fb fb-${k}"><div class="rgroup-head"><b>${title}</b> – ${esc(q)}</div>
+          <div class="fb-cols">${box(k + 'G', 'Great job…')}${box(k + 'T', 'Think about…')}</div></div>`).join('')}</section>`;
+    }
+    candidateArea(n) {
+      return `<section class="rubric-area FB" id="candidates"><h3>Award candidates</h3><p class="muted">Tick if the team is a candidate. Check with the Judge Advisor which of these optional awards this event uses.</p>
+        ${RUBRIC.CANDIDATES.map(([f, name, desc]) => `<label class="cand"><input type="checkbox" data-key="${n}|${f}" data-field="${f}" ${this.value(n + '|' + f) ? 'checked' : ''}>
+          <span><b>${name}</b> <span class="muted">${esc(desc)}</span></span></label>`).join('')}</section>`;
+    }
+    tab_rooms() {
+      const teams = [...this.state.teams].sort((a, b) => a.number - b.number);
+      const rooms = new Map();
+      for (const t of this.roomTeams(null)) if (t.room) (rooms.get(t.room) || rooms.set(t.room, []).get(t.room)).push(t);
+      const summary = rooms.size ? `<table class="plain"><tr><th>Room</th><th>Teams</th><th>Times</th><th>Rubric scores</th><th>Exceeds comments needed</th><th>Feedback written</th><th></th></tr>
+        ${[...rooms].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true })).map(([room, list]) => {
+          const ps = list.map(t => this.progress(t.number)), sum = k => ps.reduce((s, p) => s + p[k], 0);
+          return `<tr><td><b>${esc(room)}</b></td><td>${list.length}</td><td>${esc([list[0].slot, list[list.length - 1].slot].filter(Boolean).join(' – '))}</td>
+            <td>${sum('scored')} of ${list.length * 20}${ps.every(p => p.done) ? ' ✓' : ''}</td><td>${sum('exceedsMissing') || ''}</td><td>${ps.filter(p => p.feedback).length} of ${list.length} teams</td>
+            <td><button class="secondary" data-open-room="${esc(room)}">Open</button></td></tr>`;
+        }).join('')}</table>` : '<p class="muted">No judging rooms yet. Paste the judging schedule below, or type a room and time for each team.</p>';
+      const unassigned = teams.filter(t => !t.room).length;
+      const multi = this.divisionList.length > 1;
+      this.sched ??= { text: '', replace: true };
+      const sp = this.sched.result;
+      const preview = sp ? `<div class="notice ${sp.entries.length && !sp.problems.length ? 'good' : 'warn'}">
+          ${sp.entries.length ? `<b>${sp.entries.length} team${sp.entries.length === 1 ? '' : 's'}</b> in <b>${new Set(sp.entries.map(e => e.room)).size} room${new Set(sp.entries.map(e => e.room)).size === 1 ? '' : 's'}</b>: ${[...new Set(sp.entries.map(e => e.room))].map(esc).join(', ')}.` : 'No teams found. Copy the room, time and team number columns, or a grid with rooms across the top.'}
+          ${sp.problems.length ? `<ul>${sp.problems.slice(0, 8).map(m => `<li>${esc(m)}</li>`).join('')}${sp.problems.length > 8 ? `<li>…and ${sp.problems.length - 8} more</li>` : ''}</ul>` : ''}</div>
+        ${sp.entries.length ? `<label><input type="checkbox" id="sched-replace" ${this.sched.replace ? 'checked' : ''}> Take teams that aren't in this paste out of their rooms</label>
+          <div class="row"><button data-sched="apply">Apply schedule</button><button class="secondary" data-sched="clear">Clear</button></div>` : ''}` : '';
+      return `<div class="card"><h2>Judging rooms</h2>${summary}${rooms.size && unassigned ? `<p class="notice warn">${unassigned} team${unassigned === 1 ? ' is' : 's are'} not in a room yet.</p>` : ''}
+          <p class="muted">Judges sign in with the judge PIN and pick their room. They see only that room's teams, without rankings. <b>Open</b> shows a room exactly as its judges see it.</p></div>
+        <details class="card" id="sched-panel" ${this.sched.open || !rooms.size ? 'open' : ''}><summary><b>Paste the judging schedule</b></summary>
+          <p class="muted">Copy from the schedule spreadsheet and paste here. Either one row per team with room, time and team number columns (any order; a header row is fine), or a grid with room names across the top, times down the side and team numbers in the cells.</p>
+          <textarea id="sched-text" rows="6" placeholder="Paste the schedule here">${esc(this.sched.text)}</textarea>${preview}</details>
+        <div class="grid-wrap"><table class="grid"><thead><tr><th>Team #</th><th class="name">Team Name</th>${multi ? '<th>Division</th>' : ''}<th class="name">Judging room</th><th>Time</th></tr></thead><tbody>
+        ${teams.map(t => `<tr><td class="num">${t.number}</td><td class="name">${esc(t.name)}</td>${multi ? `<td>${esc(t.division.replace('D', 'Division '))}</td>` : ''}
+          <td class="name"><input class="cell text room-in" id="room-${t.number}" data-sched-team="${t.number}" value="${esc(t.room)}" list="room-names" maxlength="40" autocomplete="off" aria-label="Team ${t.number} judging room"></td>
+          <td><input class="cell wide" id="slot-${t.number}" data-sched-team="${t.number}" value="${esc(t.slot)}" maxlength="20" autocomplete="off" inputmode="text" aria-label="Team ${t.number} judging time"></td></tr>`).join('')}
+        </tbody></table></div><datalist id="room-names">${[...rooms.keys()].map(r => `<option value="${esc(r)}">`).join('')}</datalist>
+        <p class="muted">Changes save when you leave the box. Judges in a room see changes within a few seconds.</p>`;
+    }
+    schedText(text) {
+      this.sched.text = text;
+      this.sched.open = true;
+      this.sched.result = text.trim() ? SheetPaste.parseSchedule(text, this.state.teams.map(t => t.number)) : null;
+    }
+    async schedApply(button) {
+      button.disabled = true;
+      try {
+        await api('PUT', `/api/t/${this.slug}/schedule`, { entries: this.sched.result.entries, replace: this.sched.replace });
+        toast(`Schedule applied: ${this.sched.result.entries.length} teams.`);
+        this.sched = { text: '', replace: true };
+        await this.reloadState();
+        this.render(true);
+      } catch (e) { toast(offlineError(e) ? 'Setting the schedule needs a connection.' : e.message, true); button.disabled = false; }
+    }
+    async saveSlot(number) {
+      const team = this.state.teams.find(t => t.number === number);
+      const room = $('#room-' + number).value.trim(), slot = $('#slot-' + number).value.trim();
+      if (room === team.room && slot === team.slot) return;
+      try {
+        await api('PUT', `/api/t/${this.slug}/schedule`, { entries: [{ team: number, room, slot }] });
+        team.room = room; team.slot = slot;
+        this.render(true);
+      } catch (e) { toast(offlineError(e) ? 'Setting the schedule needs a connection.' : e.message, true); }
     }
     tab_teams() {
       return `<div class="card"><label><input type="checkbox" id="dual" ${this.state.tournament.dual_emcee ? 'checked' : ''}> Two emcees</label><p class="muted">Alternates shading in the closing ceremony script so two emcees can read it.</p></div>

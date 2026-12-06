@@ -63,6 +63,12 @@ def connect():
         conn.execute("alter table tournaments add column generation integer not null default 1")
     if "practice" not in columns:
         conn.execute("alter table tournaments add column practice integer not null default 0")
+    # Judging rooms: each team is judged in one room at one time; a judge's session remembers its room.
+    if "room" not in {r["name"] for r in conn.execute("pragma table_info(teams)")}:
+        conn.execute("alter table teams add column room text not null default ''")
+        conn.execute("alter table teams add column slot text not null default ''")
+    if "room" not in {r["name"] for r in conn.execute("pragma table_info(sessions)")}:
+        conn.execute("alter table sessions add column room text")
     return conn
 
 
@@ -120,13 +126,14 @@ class Session(BaseModel):
     role: str  # admin | ja | judge
     slug: str | None
     label: str
+    room: str | None = None  # judges: the judging room they picked
 
 
 def start_session(response: Response, role: str, slug: str | None, label: str):
     token = secrets.token_urlsafe(32)
     with _lock:
         db.execute("delete from sessions where expires < ?", (time.time(),))
-        db.execute("insert into sessions values(?,?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), role, slug, label, time.time() + SESSION_SECONDS))
+        db.execute("insert into sessions(token_hash, role, slug, label, expires) values(?,?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), role, slug, label, time.time() + SESSION_SECONDS))
     response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=SECURE_COOKIE, samesite="strict", path="/")
 
 
@@ -140,7 +147,7 @@ def current_session(request: Request) -> Session:
     # Mutating requests must come from our own scripts (CSRF defence with SameSite=Strict).
     if request.method not in ("GET", "HEAD") and request.headers.get("x-ojs") != "1":
         raise HTTPException(403, "Missing request header.")
-    return Session(role=row["role"], slug=row["slug"], label=row["label"])
+    return Session(role=row["role"], slug=row["slug"], label=row["label"], room=row["room"])
 
 
 def require_admin(s: Session = Depends(current_session)) -> Session:
@@ -161,8 +168,13 @@ def tournament_access(slug: str, s: Session, roles=("ja", "judge")) -> sqlite3.R
 # ---------------------------------------------------------------- field rules
 RUBRIC = re.compile(r"^(IP|RD)\d$")
 ROUND = re.compile(r"^(RG|GP)[123]$")
-TEXT_FIELDS = {"NOTE": 2000, "IPC": 4000, "RDC": 4000}
-JUDGE_FIELDS = re.compile(r"^(IP\d|RD\d|IPC|RDC)$")
+# NOTE: JA notes. IPC/RDC: area comments. IPX0-9/RDX0-9: "How has the team exceeded?" for a criterion
+# scored 4. CVG/IPG/RDG and CVT/IPT/RDT: the feedback page's "Great job" and "Think about" boxes.
+TEXT_FIELDS = {"NOTE": 2000, "IPC": 4000, "RDC": 4000, "CVG": 4000, "CVT": 4000, "IPG": 4000, "IPT": 4000, "RDG": 4000, "RDT": 4000,
+               **{f"{a}X{i}": 1000 for a in ("IP", "RD") for i in range(10)}}
+# Award candidate ticks from the feedback page: Breakthrough, Rising All-Star, Motivate.
+CANDIDATE_FIELDS = ("CANDB", "CANDR", "CANDM")
+JUDGE_FIELDS = re.compile(r"^(IP\d|RD\d|IPC|RDC|IPX\d|RDX\d|CVG|CVT|IPG|IPT|RDG|RDT|CANDB|CANDR|CANDM)$")
 
 
 def award_labels(config: dict, division: str) -> set[str]:
@@ -201,6 +213,10 @@ def check_value(field: str, value, config: dict, division: str):
         if value in ("Yes", "No", "Alt"):
             return value
         raise HTTPException(400, "Advance must be Yes, No or Alt.")
+    if field in CANDIDATE_FIELDS:
+        if value == "Yes":
+            return value
+        raise HTTPException(400, "An award candidate is ticked (Yes) or blank.")
     if field in TEXT_FIELDS:
         if isinstance(value, str) and len(value) <= TEXT_FIELDS[field]:
             return value
@@ -269,10 +285,20 @@ def me(s: Session = Depends(current_session)):
 
 
 # ---------------------------------------------------------------- tournament data
-def state_of(t: sqlite3.Row) -> dict:
-    teams = [dict(r) for r in db.execute("select number, name, coach, pod, division from teams where slug=? order by division, number", (t["slug"],))]
+def room_filter(s: "Session") -> tuple[str, tuple]:
+    """A judge who picked a room sees only that room's teams and their entries."""
+    if s.role == "judge" and s.room is not None:
+        return " and team in (select number from teams where slug=? and room=?)", (s.slug, s.room)
+    return "", ()
+
+
+def state_of(t: sqlite3.Row, s: "Session") -> dict:
+    where, args = room_filter(s)
+    team_where = " and room=?" if args else ""
+    teams = [dict(r) for r in db.execute(f"select number, name, coach, pod, division, room, slot from teams where slug=?{team_where} order by division, number",
+                                          (t["slug"], *args[1:]))]
     cells, revs = {}, {}
-    for r in db.execute("select team, field, value, rev from cells where slug=?", (t["slug"],)):
+    for r in db.execute(f"select team, field, value, rev from cells where slug=?{where}", (t["slug"], *args)):
         key = f"{r['team']}|{r['field']}"
         revs[key] = r["rev"]
         if r["value"] is not None:
@@ -287,13 +313,14 @@ def state_of(t: sqlite3.Row) -> dict:
 
 @app.get("/api/t/{slug}/state")
 def get_state(slug: str, s: Session = Depends(current_session)):
-    return state_of(tournament_access(slug, s))
+    return state_of(tournament_access(slug, s), s)
 
 
 @app.get("/api/t/{slug}/changes")
 def get_changes(slug: str, since: int, s: Session = Depends(current_session)):
     t = tournament_access(slug, s)
-    rows = db.execute("select team, field, value, rev from cells where slug=? and rev>? order by rev", (slug, since)).fetchall()
+    where, args = room_filter(s)
+    rows = db.execute(f"select team, field, value, rev from cells where slug=? and rev>?{where} order by rev", (slug, since, *args)).fetchall()
     meta_rev = db.execute("select value from settings where key=?", ("meta_rev:" + slug,)).fetchone()
     return {
         "rev": t["rev"],
@@ -321,7 +348,9 @@ class Changes(BaseModel):
 def put_cells(slug: str, body: Changes, s: Session = Depends(current_session)):
     t = tournament_access(slug, s)
     config = json.loads(t["config"])
-    divisions = {r["number"]: r["division"] for r in db.execute("select number, division from teams where slug=?", (slug,))}
+    team_rows = db.execute("select number, division, room from teams where slug=?", (slug,)).fetchall()
+    divisions = {r["number"]: r["division"] for r in team_rows}
+    rooms = {r["number"]: r["room"] for r in team_rows}
     applied, conflicts = [], []
     with _lock:
         current = db.execute("select rev, generation from tournaments where slug=?", (slug,)).fetchone()
@@ -335,6 +364,8 @@ def put_cells(slug: str, body: Changes, s: Session = Depends(current_session)):
                     raise HTTPException(400, f"Team {c.team} is not in this tournament.")
                 if s.role == "judge" and not JUDGE_FIELDS.match(c.field):
                     raise HTTPException(403, "Judges can enter rubric scores and comments only.")
+                if s.role == "judge" and s.room is not None and rooms[c.team] != s.room:
+                    raise HTTPException(403, f"Team {c.team} is not judged in {s.room}.")
                 value = check_value(c.field, c.value, config, divisions[c.team])
                 old = db.execute("select value, rev from cells where slug=? and team=? and field=?", (slug, c.team, c.field)).fetchone()
                 old_value = json.loads(old["value"]) if old and old["value"] else None
@@ -392,6 +423,70 @@ def put_settings(slug: str, body: Settings, s: Session = Depends(current_session
     with _lock:
         db.execute("update tournaments set dual_emcee=? where slug=?", (int(body.dual_emcee), slug))
     bump_meta(slug, s.label, "DUAL_EMCEE", None, bool(t["dual_emcee"]), body.dual_emcee)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- judging rooms
+@app.get("/api/t/{slug}/rooms")
+def get_rooms(slug: str, s: Session = Depends(current_session)):
+    """Room names, with each room's teams and times, for the judges' room picker. No scores."""
+    tournament_access(slug, s)
+    rooms: dict[str, list] = {}
+    for r in db.execute("select number, name, slot, room from teams where slug=? and room<>'' order by room, slot, number", (slug,)):
+        rooms.setdefault(r["room"], []).append({"number": r["number"], "name": r["name"], "slot": r["slot"]})
+    return [{"room": k, "teams": v} for k, v in rooms.items()]
+
+
+class RoomPick(BaseModel):
+    room: str | None = Field(default=None, max_length=40)
+
+
+@app.put("/api/t/{slug}/myroom")
+def pick_room(slug: str, body: RoomPick, request: Request, s: Session = Depends(current_session)):
+    """A judge picks the room they are judging in (None: no room, when none are set up)."""
+    tournament_access(slug, s, roles=("judge",))
+    if body.room is not None and not db.execute("select 1 from teams where slug=? and room=?", (slug, body.room)).fetchone():
+        raise HTTPException(404, "There is no judging room by that name.")
+    label = f"Judge ({body.room})" if body.room else "Judge"
+    with _lock:
+        db.execute("update sessions set room=?, label=? where token_hash=?", (body.room, label, hashlib.sha256(request.cookies[COOKIE].encode()).hexdigest()))
+    return Session(role=s.role, slug=s.slug, label=label, room=body.room)
+
+
+class Slot(BaseModel):
+    team: int
+    room: str = Field(default="", max_length=40)
+    slot: str = Field(default="", max_length=20)
+
+
+class Schedule(BaseModel):
+    entries: list[Slot] = Field(max_length=400)
+    replace: bool = False  # True: teams not listed are taken out of their rooms
+
+
+@app.put("/api/t/{slug}/schedule")
+def put_schedule(slug: str, body: Schedule, s: Session = Depends(current_session)):
+    """Set teams' judging rooms and times (the Judge Advisor, on the morning of the tournament)."""
+    tournament_access(slug, s, roles=("ja",))
+    known = {r["number"] for r in db.execute("select number from teams where slug=?", (slug,))}
+    unknown = [e.team for e in body.entries if e.team not in known]
+    if unknown:
+        raise HTTPException(400, f"Not in this tournament: team {', '.join(map(str, unknown))}.")
+    if len({e.team for e in body.entries}) != len(body.entries):
+        raise HTTPException(400, "A team is listed more than once.")
+    with _lock:
+        db.execute("begin immediate")
+        try:
+            if body.replace:
+                db.execute("update teams set room='', slot='' where slug=?", (slug,))
+            db.executemany("update teams set room=?, slot=? where slug=? and number=?",
+                           [(e.room.strip(), e.slot.strip(), slug, e.team) for e in body.entries])
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
+            raise
+    bump_meta(slug, s.label, "SCHEDULE", body.entries[0].team if len(body.entries) == 1 else None, None,
+              {"room": body.entries[0].room, "slot": body.entries[0].slot} if len(body.entries) == 1 else {"teams": len(body.entries), "replace": body.replace})
     return {"ok": True}
 
 
@@ -543,7 +638,7 @@ def admin_create(body: TournamentIn, s: Session = Depends(require_admin)):
             db.execute("insert into tournaments(slug, name, config, dual_emcee, ja_pin, judge_pin, rev, created_at) values(?,?,?,?,?,?,?,?)",
                        (slug, body.config["INFO"]["tournament_long_name"], json.dumps(body.config), int(body.dual_emcee),
                         hash_secret(body.ja_pin), hash_secret(body.judge_pin), 1, time.time()))
-            db.executemany("insert into teams values(?,?,?,?,?,?)", [(slug, t.number, t.name.strip(), t.coach.strip(), t.pod, t.division) for t in body.teams])
+            db.executemany("insert into teams(slug, number, name, coach, pod, division) values(?,?,?,?,?,?)", [(slug, t.number, t.name.strip(), t.coach.strip(), t.pod, t.division) for t in body.teams])
             db.executemany("insert into cells values(?,?,?,?,?,?,?)",
                            [(slug, team, field, json.dumps(v), 1, time.time(), "Import") for team, field, v in checked if v is not None])
             db.execute("insert into audit(slug, ts, actor, field, new) values(?,?,?,?,?)", (slug, time.time(), s.label, "IMPORT", json.dumps({"teams": len(body.teams), "cells": len(checked)})))

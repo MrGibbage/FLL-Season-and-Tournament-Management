@@ -49,7 +49,7 @@ def build():
     stamp = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(dist.rglob("*")) if p.is_file())).hexdigest()[:10]
     index = dist / "index.html"
     html = index.read_text(encoding="utf-8")
-    stamped = ("style.css", "calc.js", "sheetpaste.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js")
+    stamped = ("style.css", "calc.js", "rubric.js", "sheetpaste.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js")
     for name in stamped:
         if f'"{name}"' not in html:
             raise ValueError(f"index.html no longer loads {name}; update build_web_ojs.py")
