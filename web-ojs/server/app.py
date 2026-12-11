@@ -1,8 +1,8 @@
 """Web OJS API: stores tournament inputs, enforces scoring rules, handles PIN logins.
 
 All scores, ranks and award checks are computed in the browser (web/calc.js and
-browser-TOAST's engine). The server stores only what people enter, one "cell" per
-team and field, with a tournament-wide revision number that clients poll.
+browser-TOAST's engine). The server stores entered cells and the Judge Advisor's
+published ceremony snapshot, tied to the input revisions that produced it.
 """
 import hashlib
 import hmac
@@ -17,7 +17,7 @@ import time
 from collections import defaultdict, deque
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 DB_PATH = os.environ.get("OJS_DB", "/data/ojs.sqlite3")
 COOKIE = "ojs_session"
@@ -45,6 +45,13 @@ create table if not exists audit(
   team integer, field text not null, old text, new text);
 create table if not exists sessions(
   token_hash text primary key, role text not null, slug text, label text not null, expires real not null);
+create table if not exists ceremonies(
+  slug text primary key references tournaments(slug) on delete cascade,
+  html text not null, name text not null, source_rev integer not null,
+  source_meta_rev integer not null, generation integer not null, finalized_at real not null);
+create table if not exists retired_teams(
+  slug text not null references tournaments(slug) on delete cascade,
+  number integer not null, entry_version integer not null, primary key(slug, number));
 """
 
 _lock = threading.Lock()
@@ -63,10 +70,14 @@ def connect():
         conn.execute("alter table tournaments add column generation integer not null default 1")
     if "practice" not in columns:
         conn.execute("alter table tournaments add column practice integer not null default 0")
+    if "emcee_pin" not in columns:
+        conn.execute("alter table tournaments add column emcee_pin text")
     # Judging rooms: each team is judged in one room at one time; a judge's session remembers its room.
     if "room" not in {r["name"] for r in conn.execute("pragma table_info(teams)")}:
         conn.execute("alter table teams add column room text not null default ''")
         conn.execute("alter table teams add column slot text not null default ''")
+    if "entry_version" not in {r["name"] for r in conn.execute("pragma table_info(teams)")}:
+        conn.execute("alter table teams add column entry_version integer not null default 1")
     if "room" not in {r["name"] for r in conn.execute("pragma table_info(sessions)")}:
         conn.execute("alter table sessions add column room text")
     return conn
@@ -123,7 +134,7 @@ def client_ip(request: Request) -> str:
 
 # ---------------------------------------------------------------- sessions
 class Session(BaseModel):
-    role: str  # admin | ja | judge
+    role: str  # admin | ja | judge | emcee
     slug: str | None
     label: str
     room: str | None = None  # judges: the judging room they picked
@@ -250,10 +261,12 @@ def login(body: Login, request: Request, response: Response):
         role = "ja"
     elif t and check_secret(body.pin, t["judge_pin"]):
         role = "judge"
+    elif t and t["emcee_pin"] and check_secret(body.pin, t["emcee_pin"]):
+        role = "emcee"
     if not role:
         record_failure(ip, "t:" + body.slug)
         raise HTTPException(401, "That PIN is not correct for this tournament.")
-    start_session(response, role, body.slug, "Judge Advisor" if role == "ja" else "Judge")
+    start_session(response, role, body.slug, {"ja": "Judge Advisor", "judge": "Judge", "emcee": "Emcee"}[role])
     return {"role": role, "slug": body.slug}
 
 
@@ -285,6 +298,70 @@ def me(s: Session = Depends(current_session)):
 
 
 # ---------------------------------------------------------------- tournament data
+def meta_revision(slug: str) -> int:
+    row = db.execute("select value from settings where key=?", ("meta_rev:" + slug,)).fetchone()
+    return int(row["value"]) if row else 0
+
+
+def ceremony_status_of(t: sqlite3.Row) -> dict:
+    row = db.execute("select source_rev, source_meta_rev, generation, finalized_at from ceremonies where slug=?", (t["slug"],)).fetchone()
+    ready = bool(row and row["source_rev"] == t["rev"] and row["source_meta_rev"] == meta_revision(t["slug"]) and row["generation"] == t["generation"])
+    return {"name": t["name"], "ready": ready, "finalized_at": row["finalized_at"] if ready else None}
+
+
+@app.get("/api/t/{slug}/ceremony/status")
+def ceremony_status(slug: str, s: Session = Depends(current_session)):
+    with _lock:
+        return ceremony_status_of(tournament_access(slug, s, roles=("ja", "emcee")))
+
+
+@app.get("/api/t/{slug}/ceremony")
+def get_ceremony(slug: str, s: Session = Depends(current_session)):
+    with _lock:
+        t = tournament_access(slug, s, roles=("ja", "emcee"))
+        status = ceremony_status_of(t)
+        if not status["ready"]:
+            raise HTTPException(409, "The Judge Advisor hasn't finished the closing ceremony yet.")
+        row = db.execute("select html, name from ceremonies where slug=?", (slug,)).fetchone()
+        return {**status, "html": row["html"], "filename": row["name"]}
+
+
+class CeremonyPublication(BaseModel):
+    html: str = Field(min_length=1, max_length=2_000_000)
+    name: str = Field(min_length=1, max_length=200)
+    source_rev: int
+    source_meta_rev: int
+    generation: int
+
+
+@app.put("/api/t/{slug}/ceremony")
+def finalize_ceremony(slug: str, body: CeremonyPublication, s: Session = Depends(current_session)):
+    with _lock:
+        t = tournament_access(slug, s, roles=("ja",))
+        if (body.source_rev, body.source_meta_rev, body.generation) != (t["rev"], meta_revision(slug), t["generation"]):
+            raise HTTPException(409, "Tournament data changed. Check the ceremony again before finalizing.")
+        now = time.time()
+        db.execute("begin immediate")
+        try:
+            db.execute("insert into ceremonies values(?,?,?,?,?,?,?) on conflict(slug) do update set html=excluded.html, name=excluded.name, source_rev=excluded.source_rev, source_meta_rev=excluded.source_meta_rev, generation=excluded.generation, finalized_at=excluded.finalized_at",
+                       (slug, body.html, body.name, t["rev"], meta_revision(slug), t["generation"], now))
+            db.execute("insert into audit(slug, ts, actor, field, new) values(?,?,?,?,?)", (slug, now, s.label, "CEREMONY_FINALIZED", json.dumps(body.name)))
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
+            raise
+    return {"ready": True, "finalized_at": now}
+
+
+@app.delete("/api/t/{slug}/ceremony")
+def withdraw_ceremony(slug: str, s: Session = Depends(current_session)):
+    with _lock:
+        tournament_access(slug, s, roles=("ja",))
+        db.execute("delete from ceremonies where slug=?", (slug,))
+        db.execute("insert into audit(slug, ts, actor, field) values(?,?,?,?)", (slug, time.time(), s.label, "CEREMONY_WITHDRAWN"))
+    return {"ready": False}
+
+
 def room_filter(s: "Session") -> tuple[str, tuple]:
     """A judge who picked a room sees only that room's teams and their entries."""
     if s.role == "judge" and s.room is not None:
@@ -295,7 +372,7 @@ def room_filter(s: "Session") -> tuple[str, tuple]:
 def state_of(t: sqlite3.Row, s: "Session") -> dict:
     where, args = room_filter(s)
     team_where = " and room=?" if args else ""
-    teams = [dict(r) for r in db.execute(f"select number, name, coach, pod, division, room, slot from teams where slug=?{team_where} order by division, number",
+    teams = [dict(r) for r in db.execute(f"select number, name, coach, pod, division, room, slot, entry_version from teams where slug=?{team_where} order by division, number",
                                           (t["slug"], *args[1:]))]
     cells, revs = {}, {}
     for r in db.execute(f"select team, field, value, rev from cells where slug=?{where}", (t["slug"], *args)):
@@ -306,7 +383,7 @@ def state_of(t: sqlite3.Row, s: "Session") -> dict:
     meta_rev = db.execute("select value from settings where key=?", ("meta_rev:" + t["slug"],)).fetchone()
     return {
         "tournament": {"slug": t["slug"], "name": t["name"], "config": json.loads(t["config"]), "dual_emcee": bool(t["dual_emcee"]),
-                       "generation": t["generation"], "practice": bool(t["practice"])},
+                       "generation": t["generation"], "practice": bool(t["practice"]), "ceremony_finalized": ceremony_status_of(t)["ready"]},
         "teams": teams, "cells": cells, "revs": revs, "rev": t["rev"], "meta_rev": int(meta_rev["value"]) if meta_rev else 0,
     }
 
@@ -324,6 +401,7 @@ def get_changes(slug: str, since: int, s: Session = Depends(current_session)):
     meta_rev = db.execute("select value from settings where key=?", ("meta_rev:" + slug,)).fetchone()
     return {
         "rev": t["rev"],
+        "ceremony_finalized": ceremony_status_of(t)["ready"],
         "cells": [{"team": r["team"], "field": r["field"], "value": json.loads(r["value"]) if r["value"] else None, "rev": r["rev"]} for r in rows],
         # Team names and settings change rarely; a client reloads the full state when this moves past its rev.
         "meta_rev": int(meta_rev["value"]) if meta_rev else 0,
@@ -335,6 +413,7 @@ class Change(BaseModel):
     field: str = Field(max_length=10)
     value: int | str | None = None
     base_rev: int | None = None  # the rev the client saw for this cell; enables conflict detection
+    entry_version: int = Field(default=1, ge=1)  # never replay an old entry's edits into a re-added team
 
 
 class Changes(BaseModel):
@@ -346,13 +425,15 @@ class Changes(BaseModel):
 
 @app.put("/api/t/{slug}/cells")
 def put_cells(slug: str, body: Changes, s: Session = Depends(current_session)):
-    t = tournament_access(slug, s)
-    config = json.loads(t["config"])
-    team_rows = db.execute("select number, division, room from teams where slug=?", (slug,)).fetchall()
-    divisions = {r["number"]: r["division"] for r in team_rows}
-    rooms = {r["number"]: r["room"] for r in team_rows}
     applied, conflicts = [], []
     with _lock:
+        # Management can change allocations while a score client is saving.
+        t = tournament_access(slug, s)
+        config = json.loads(t["config"])
+        team_rows = db.execute("select number, division, room, entry_version from teams where slug=?", (slug,)).fetchall()
+        divisions = {r["number"]: r["division"] for r in team_rows}
+        rooms = {r["number"]: r["room"] for r in team_rows}
+        versions = {r["number"]: r["entry_version"] for r in team_rows}
         current = db.execute("select rev, generation from tournaments where slug=?", (slug,)).fetchone()
         if body.generation is not None and body.generation != current["generation"]:
             raise HTTPException(409, "This tournament was cleared after these changes were made, so they were discarded.")
@@ -361,7 +442,9 @@ def put_cells(slug: str, body: Changes, s: Session = Depends(current_session)):
         try:
             for c in body.changes:
                 if c.team not in divisions:
-                    raise HTTPException(400, f"Team {c.team} is not in this tournament.")
+                    raise HTTPException(409, f"Team {c.team} was removed from this tournament. Reload its roster.")
+                if c.entry_version != versions[c.team]:
+                    raise HTTPException(409, f"Team {c.team} was removed and re-added. Edits from its former entry cannot be saved.")
                 if s.role == "judge" and not JUDGE_FIELDS.match(c.field):
                     raise HTTPException(403, "Judges can enter rubric scores and comments only.")
                 if s.role == "judge" and s.room is not None and rooms[c.team] != s.room:
@@ -393,8 +476,173 @@ def put_cells(slug: str, body: Changes, s: Session = Depends(current_session)):
 def bump_meta(slug: str, actor: str, field: str, team: int | None, old, new):
     """Record a roster/settings change; clients reload the full state when meta_rev moves."""
     with _lock:
-        db.execute("insert into settings values(?, '1') on conflict(key) do update set value=cast(value as integer)+1", ("meta_rev:" + slug,))
-        db.execute("insert into audit(slug, ts, actor, team, field, old, new) values(?,?,?,?,?,?,?)", (slug, time.time(), actor, team, field, json.dumps(old), json.dumps(new)))
+        record_meta_change(slug, actor, field, team, old, new)
+
+
+def record_meta_change(slug: str, actor: str, field: str, team: int | None, old, new):
+    """Called with the write lock held; can participate in the caller's transaction."""
+    db.execute("insert into settings values(?, '1') on conflict(key) do update set value=cast(value as integer)+1", ("meta_rev:" + slug,))
+    db.execute("insert into audit(slug, ts, actor, team, field, old, new) values(?,?,?,?,?,?,?)", (slug, time.time(), actor, team, field, json.dumps(old), json.dumps(new)))
+
+
+def tournament_divisions(t: sqlite3.Row) -> list[str]:
+    config = json.loads(t["config"])
+    divisions = {r["division"] for r in db.execute("select distinct division from teams where slug=?", (t["slug"],))}
+    divisions.update(f.get("division", "") for f in config["INFO"].get("ojs_files", []))
+    return sorted(divisions) or (["D1", "D2"] if config["INFO"].get("using_divisions") else [""])
+
+
+class TeamCreate(BaseModel):
+    number: int = Field(gt=0, strict=True)
+    name: str = Field(min_length=1, max_length=120)
+    coach: str = Field(default="", max_length=120)
+    division: str = Field(default="", pattern=r"^(|D1|D2)$")
+    pod: int | None = Field(default=None, ge=1, strict=True)
+    room: str = Field(default="", max_length=40)
+    slot: str = Field(default="", max_length=20)
+
+
+@app.post("/api/t/{slug}/teams")
+def add_team(slug: str, body: TeamCreate, s: Session = Depends(require_admin)):
+    with _lock:
+        t = tournament_access(slug, s, roles=("ja",))
+        if t["archived"]:
+            raise HTTPException(409, "Reopen this tournament before changing its setup.")
+        if not body.name.strip():
+            raise HTTPException(400, "Enter a team name.")
+        if body.division not in tournament_divisions(t):
+            raise HTTPException(400, "Choose one of this tournament's divisions.")
+        if db.execute("select 1 from teams where slug=? and number=?", (slug, body.number)).fetchone():
+            raise HTTPException(409, f"Team {body.number} is already in this tournament.")
+        if db.execute("select count(*) from teams where slug=?", (slug,)).fetchone()[0] >= 400:
+            raise HTTPException(400, "A tournament can have at most 400 teams.")
+        retired = db.execute("select entry_version from retired_teams where slug=? and number=?", (slug, body.number)).fetchone()
+        version = retired["entry_version"] + 1 if retired else 1
+        entry = {**body.model_dump(), "name": body.name.strip(), "coach": body.coach.strip(), "room": body.room.strip(), "slot": body.slot.strip(), "entry_version": version}
+        db.execute("begin immediate")
+        try:
+            db.execute("insert into teams(slug,number,name,coach,pod,division,room,slot,entry_version) values(?,?,?,?,?,?,?,?,?)",
+                       (slug, entry["number"], entry["name"], entry["coach"], entry["pod"], entry["division"], entry["room"], entry["slot"], version))
+            record_meta_change(slug, s.label, "TEAM_ADDED", body.number, None, entry)
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
+            raise
+    return {"team": entry}
+
+
+class TeamDelete(BaseModel):
+    confirm_number: StrictInt
+    entry_version: int = Field(default=1, ge=1)
+
+
+@app.delete("/api/t/{slug}/teams/{number}")
+def delete_team(slug: str, number: int, body: TeamDelete, s: Session = Depends(require_admin)):
+    with _lock:
+        t = tournament_access(slug, s, roles=("ja",))
+        if t["archived"]:
+            raise HTTPException(409, "Reopen this tournament before changing its roster.")
+        if body.confirm_number != number:
+            raise HTTPException(400, "Type this team's number to confirm deletion.")
+        row = db.execute("select * from teams where slug=? and number=?", (slug, number)).fetchone()
+        if not row:
+            raise HTTPException(404, "That team is no longer in this tournament.")
+        if row["entry_version"] != body.entry_version:
+            raise HTTPException(409, "This team was removed and re-added. Reload the roster before deleting it.")
+        if db.execute("select 1 from cells where slug=? and team=? and value is not null limit 1", (slug, number)).fetchone():
+            raise HTTPException(409, "This team has entered data. Teams with scores, comments, notes, awards, or advancement selections cannot be deleted.")
+        db.execute("begin immediate")
+        try:
+            db.execute("insert into retired_teams values(?,?,?) on conflict(slug, number) do update set entry_version=excluded.entry_version", (slug, number, row["entry_version"]))
+            db.execute("delete from teams where slug=? and number=?", (slug, number))
+            record_meta_change(slug, s.label, "TEAM_DELETED", number, dict(row), None)
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
+            raise
+    return {"ok": True}
+
+
+class AwardUpdate(BaseModel):
+    id: str
+    counts: dict[str, StrictInt]
+    labels: list[str] | None = Field(default=None, max_length=400)
+
+
+class AwardUpdates(BaseModel):
+    source_meta_rev: int
+    awards: list[AwardUpdate] = Field(min_length=1, max_length=100)
+
+
+@app.put("/api/t/{slug}/awards")
+def update_awards(slug: str, body: AwardUpdates, s: Session = Depends(current_session)):
+    with _lock:
+        t = tournament_access(slug, s, roles=("ja",))
+        if t["archived"]:
+            raise HTTPException(409, "Reopen this tournament before changing its setup.")
+        if body.source_meta_rev != meta_revision(slug):
+            raise HTTPException(409, "Tournament setup changed on another device. Reload the setup and try again.")
+        old = json.loads(t["config"])
+        config = json.loads(t["config"])
+        awards = {a["ID"]: a for a in config["AWARDS"]}
+        if len({a.id for a in body.awards}) != len(body.awards):
+            raise HTTPException(400, "An award was included more than once.")
+        for change in body.awards:
+            award = awards.get(change.id)
+            if not award or change.id == "ADV":
+                raise HTTPException(400, f"Unknown award: {change.id}")
+            scopes = {"D1_count", "D2_count"} if config["INFO"].get("using_divisions") and award.get("DivAwd") else {"TournCount"}
+            if not change.counts or not set(change.counts) <= scopes or any(n < 0 or n > 400 for n in change.counts.values()):
+                raise HTTPException(400, "Award counts must be whole numbers from 0 to 400 in the correct scope.")
+            award.update(change.counts)
+            if change.labels is not None:
+                award["Labels"] = [label.strip() for label in change.labels]
+            labels = award.get("Labels") or []
+            count = max(award.get(k, 0) for k in scopes)
+            if change.id != "P_AWD_RG" and (len(labels) < count or any(not isinstance(label, str) or not label.strip() or len(label) > 160 for label in labels) or len(set(labels)) != len(labels)):
+                raise HTTPException(400, f"{award.get('Name', change.id)}: provide a distinct, nonempty label for every place (up to 160 characters each).")
+        for division in tournament_divisions(t):
+            labels = []
+            for award in config["AWARDS"]:
+                if award["ID"] in ("P_AWD_RG", "ADV"):
+                    continue
+                key = division + "_count" if config["INFO"].get("using_divisions") and award.get("DivAwd") else "TournCount"
+                labels.extend((award.get("Labels") or [])[:award.get(key, 0)])
+            if len(labels) != len(set(labels)):
+                raise HTTPException(400, "Different awards cannot offer the same place label in a division.")
+        selected = db.execute("select c.team, c.value, t.division from cells c join teams t on t.slug=c.slug and t.number=c.team where c.slug=? and c.field='AWARD' and c.value is not null", (slug,)).fetchall()
+        for row in selected:
+            label = json.loads(row["value"])
+            if label not in award_labels(config, row["division"]):
+                raise HTTPException(409, f"Team {row['team']} already has {label}. Resolve that assignment before removing or renaming its place.")
+            for original in old["AWARDS"]:
+                if original["ID"] in ("P_AWD_RG", "ADV"):
+                    continue
+                key = row["division"] + "_count" if old["INFO"].get("using_divisions") and original.get("DivAwd") else "TournCount"
+                if label in (original.get("Labels") or [])[:original.get(key, 0)]:
+                    updated = awards[original["ID"]]
+                    if label not in (updated.get("Labels") or [])[:updated.get(key, 0)]:
+                        raise HTTPException(409, f"Team {row['team']} already has {label}. Its place must stay in the same award; resolve the assignment first.")
+        for award in config["AWARDS"]:
+            if award["ID"] in ("P_AWD_RG", "ADV"):
+                continue
+            scope_divisions = tournament_divisions(t) if config["INFO"].get("using_divisions") and award.get("DivAwd") else [None]
+            for division in scope_divisions:
+                count = award.get(division + "_count" if division is not None else "TournCount", 0)
+                winners = sum(json.loads(r["value"]) in (award.get("Labels") or []) and (division is None or r["division"] == division) for r in selected)
+                if winners > count:
+                    raise HTTPException(409, f"{award.get('Name', award['ID'])} already has {winners} recipients in this scope. Resolve those assignments before reducing the allocation.")
+        if config == old:
+            return {"ok": True, "meta_rev": meta_revision(slug)}
+        db.execute("begin immediate")
+        try:
+            db.execute("update tournaments set config=? where slug=?", (json.dumps(config), slug))
+            record_meta_change(slug, s.label, "AWARD_SETUP", None, old["AWARDS"], config["AWARDS"])
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
+            raise
+    return {"ok": True}
 
 
 class TeamName(BaseModel):
@@ -595,6 +843,7 @@ class TournamentIn(BaseModel):
     cells: list[CellIn] = Field(default=[], max_length=20000)
     ja_pin: str
     judge_pin: str
+    emcee_pin: str | None = None
     dual_emcee: bool = False
 
 
@@ -617,10 +866,11 @@ def admin_list(s: Session = Depends(require_admin)):
 def admin_create(body: TournamentIn, s: Session = Depends(require_admin)):
     if not isinstance(body.config.get("INFO"), dict) or not isinstance(body.config.get("AWARDS"), list):
         raise HTTPException(400, "The configuration needs INFO and AWARDS. Import a MAESTRO-generated OJS.")
-    if not (valid_pin(body.ja_pin) and valid_pin(body.judge_pin)):
+    pins = [body.ja_pin, body.judge_pin] + ([body.emcee_pin] if body.emcee_pin is not None else [])
+    if not all(valid_pin(pin) for pin in pins):
         raise HTTPException(400, "PINs must be at least 6 characters.")
-    if body.ja_pin == body.judge_pin:
-        raise HTTPException(400, "The Judge Advisor and judge PINs must differ.")
+    if len(set(pins)) != len(pins):
+        raise HTTPException(400, "The Judge Advisor, judge, and emcee PINs must differ.")
     slug = slug_for(body.config)
     if len({t.number for t in body.teams}) != len(body.teams):
         raise HTTPException(400, "Duplicate team numbers.")
@@ -635,9 +885,9 @@ def admin_create(body: TournamentIn, s: Session = Depends(require_admin)):
             raise HTTPException(409, f"A tournament named {slug} already exists. Delete it first to re-import.")
         db.execute("begin immediate")
         try:
-            db.execute("insert into tournaments(slug, name, config, dual_emcee, ja_pin, judge_pin, rev, created_at) values(?,?,?,?,?,?,?,?)",
+            db.execute("insert into tournaments(slug, name, config, dual_emcee, ja_pin, judge_pin, emcee_pin, rev, created_at) values(?,?,?,?,?,?,?,?,?)",
                        (slug, body.config["INFO"]["tournament_long_name"], json.dumps(body.config), int(body.dual_emcee),
-                        hash_secret(body.ja_pin), hash_secret(body.judge_pin), 1, time.time()))
+                        hash_secret(body.ja_pin), hash_secret(body.judge_pin), hash_secret(body.emcee_pin) if body.emcee_pin else None, 1, time.time()))
             db.executemany("insert into teams(slug, number, name, coach, pod, division) values(?,?,?,?,?,?)", [(slug, t.number, t.name.strip(), t.coach.strip(), t.pod, t.division) for t in body.teams])
             db.executemany("insert into cells values(?,?,?,?,?,?,?)",
                            [(slug, team, field, json.dumps(v), 1, time.time(), "Import") for team, field, v in checked if v is not None])
@@ -652,19 +902,30 @@ def admin_create(body: TournamentIn, s: Session = Depends(require_admin)):
 class Pins(BaseModel):
     ja_pin: str | None = None
     judge_pin: str | None = None
+    emcee_pin: str | None = None
 
 
 @app.put("/api/admin/tournaments/{slug}/pins")
 def admin_pins(slug: str, body: Pins, s: Session = Depends(require_admin)):
     t = tournament_access(slug, s)
-    for pin in (body.ja_pin, body.judge_pin):
+    for pin in (body.ja_pin, body.judge_pin, body.emcee_pin):
         if pin is not None and not valid_pin(pin):
             raise HTTPException(400, "PINs must be at least 6 characters.")
     with _lock:
+        t = tournament_access(slug, s)
+        supplied = body.model_dump(exclude_none=True)
+        for field, pin in supplied.items():
+            for other in ("ja_pin", "judge_pin", "emcee_pin"):
+                if other == field:
+                    continue
+                if (other in supplied and pin == supplied[other]) or (other not in supplied and t[other] and check_secret(pin, t[other])):
+                    raise HTTPException(400, "The Judge Advisor, judge, and emcee PINs must differ.")
         if body.ja_pin:
             db.execute("update tournaments set ja_pin=? where slug=?", (hash_secret(body.ja_pin), slug))
         if body.judge_pin:
             db.execute("update tournaments set judge_pin=? where slug=?", (hash_secret(body.judge_pin), slug))
+        if body.emcee_pin:
+            db.execute("update tournaments set emcee_pin=? where slug=?", (hash_secret(body.emcee_pin), slug))
         # Changing a PIN signs everyone out of that tournament.
         db.execute("delete from sessions where slug=?", (t["slug"],))
     return {"ok": True}

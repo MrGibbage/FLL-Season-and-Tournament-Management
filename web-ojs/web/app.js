@@ -7,6 +7,23 @@
   const C = window.OjsCalc;
   const POLL_MS = 3000;
 
+  function secretInput(id, label, attrs = '') {
+    return `<div class="secret-field"><input id="${id}" type="password" ${attrs}><button type="button" class="secret-toggle" data-secret-toggle data-secret-label="${esc(label)}" aria-label="Show ${esc(label)}" aria-controls="${id}" aria-pressed="false" title="Show ${esc(label)}"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="eye-slash" d="m3 3 18 18"/></svg></button></div>`;
+  }
+  document.addEventListener('click', ev => {
+    const button = ev.target.closest('[data-secret-toggle]');
+    if (!button) return;
+    const input = button.closest('.secret-field').querySelector('input');
+    const reveal = input.type === 'password';
+    const start = input.selectionStart, end = input.selectionEnd;
+    input.type = reveal ? 'text' : 'password';
+    input.setSelectionRange(start, end);
+    button.setAttribute('aria-pressed', String(reveal));
+    const label = `${reveal ? 'Hide' : 'Show'} ${button.dataset.secretLabel}`;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  });
+
   // ------------------------------------------------------------ helpers
   async function api(method, url, body) {
     // A timeout makes a stalled venue network count as offline instead of hanging. Saves are safe to resend:
@@ -39,7 +56,7 @@
     if ((m = /^RD(\d)$/.exec(field))) return 'RD: ' + C.RD[+m[1]];
     if ((m = /^(IP|RD)X(\d)$/.exec(field))) return `${m[1]} exceeded: ${C[m[1]][+m[2]]}`;
     return {
-      AWARD: 'Award', ADV: 'Advance?', NOTE: 'Notes', IPC: 'IP comments', RDC: 'RD comments', TEAM_NAME: 'Team name', DUAL_EMCEE: 'Two emcees', IMPORT: 'Import',
+      AWARD: 'Award', ADV: 'Advance?', NOTE: 'Notes', IPC: 'IP comments', RDC: 'RD comments', TEAM_NAME: 'Team name', TEAM_ADDED: 'Team added', TEAM_DELETED: 'Team deleted', AWARD_SETUP: 'Award allocations changed', DUAL_EMCEE: 'Two emcees', IMPORT: 'Import', CEREMONY_FINALIZED: 'Ceremony finalized for emcee', CEREMONY_WITHDRAWN: 'Ceremony withdrawn',
       PRACTICE_RANDOM: 'Random practice scores', CLEARED: 'Cleared all entries', SCHEDULE: 'Judging room and time',
       CVG: 'Core Values: great job', CVT: 'Core Values: think about', IPG: 'IP: great job', IPT: 'IP: think about', RDG: 'RD: great job', RDT: 'RD: think about',
       CANDB: 'Breakthrough candidate', CANDR: 'Rising All-Star candidate', CANDM: 'Motivate candidate',
@@ -101,11 +118,19 @@
       session = offlineError(e) ? saved.get(SESSION_KEY) : null;
       if (!session) localStorage.removeItem(SESSION_KEY);
     }
-    if (parts[0] === 'admin') { live?.stop(); live = null; return session?.role === 'admin' ? adminPage() : adminLoginPage(); }
+    if (parts[0] === 'admin') { live?.stop(); live = null; return session?.role === 'admin' ? adminPage(parts[1]) : adminLoginPage(); }
     if (parts[0] === 't' && parts[1]) {
       const slug = decodeURIComponent(parts[1]);
       if (!session || (session.role !== 'admin' && session.slug !== slug)) { live?.stop(); live = null; return loginPage(slug); }
-      if (!live || live.slug !== slug) {
+      if (session.role === 'emcee') {
+        if (!live?.isEmcee || live.slug !== slug) {
+          live?.stop();
+          live = new Emcee(slug);
+          live.start();
+        }
+        return;
+      }
+      if (!live || live.isEmcee || live.slug !== slug) {
         live?.stop();
         live = new Live(slug);
         try { await live.load(); } catch (e) { live.stop(); live = null; main.innerHTML = `<div class="card error">${esc(e.message)}</div>`; return; }
@@ -131,7 +156,7 @@
       <label for="slug">Tournament</label>
       <select id="slug" required>${list.length ? '' : '<option value="">No tournaments yet</option>'}${list.map(t => `<option value="${esc(t.slug)}" ${t.slug === preselect ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
       <label for="pin">PIN</label>
-      <input id="pin" type="password" autocomplete="off" required>
+      ${secretInput('pin', 'PIN', 'autocomplete="off" required')}
       <p class="error" id="err"></p>
       <div class="row"><button>Sign in</button><a href="#/admin" class="muted" style="margin-left:auto">Administrator</a></div>
     </form>`;
@@ -151,7 +176,7 @@
     main.onchange = main.onclick = main.onkeydown = null;
     main.innerHTML = `<form class="card narrow" id="login">
       <h1>Administrator</h1>
-      <label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required>
+      <label for="pw">Password</label>${secretInput('pw', 'password', 'autocomplete="current-password" required')}
       <p class="error" id="err"></p><button>Sign in</button>
     </form>`;
     $('#pw').focus();
@@ -162,60 +187,113 @@
   }
 
   // ------------------------------------------------------------ administration
-  async function adminPage() {
+  async function adminPage(section = 'tournaments') {
+    section = section === 'import' ? 'import' : 'tournaments';
     header('Administration');
-    main.onchange = main.onkeydown = null;
-    const list = await api('GET', '/api/admin/tournaments');
+    main.onchange = main.oninput = main.onpaste = main.onsubmit = null;
+    const list = section === 'tournaments' ? await api('GET', '/api/admin/tournaments') : [];
     main.innerHTML = `
+      <nav class="tabs admin-tabs" id="admin-navigation" aria-label="Administration pages"><button type="button" class="nav-toggle secondary" data-admin-nav-toggle aria-controls="admin-links" aria-expanded="false"><span aria-hidden="true">&#9776;</span><span>${section === 'import' ? 'Import tournament' : 'Tournaments'}</span></button><div class="nav-links" id="admin-links"><a href="#/admin" ${section === 'tournaments' ? 'class="on" aria-current="page"' : ''}>Tournaments</a><a href="#/admin/import" ${section === 'import' ? 'class="on" aria-current="page"' : ''}>Import tournament</a></div></nav>
+      ${section === 'tournaments' ? `
       <div class="card"><h2>Tournaments</h2>
-        ${list.length ? `<table class="plain"><tr><th>Tournament</th><th>Teams</th><th>Status</th><th></th></tr>
-        ${list.map(t => `<tr><td><a href="#/t/${esc(t.slug)}">${esc(t.name)}</a><div class="muted">${esc(t.slug)}</div></td><td>${t.teams}</td><td>${t.archived ? 'Archived' : 'Open'}</td>
-          <td class="row"><button class="secondary" data-act="pins" data-slug="${esc(t.slug)}">Change PINs</button>
+        ${list.length ? `<table class="plain admin-tournaments"><thead><tr><th>Tournament</th><th>Teams</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+        ${list.map(t => `<tr><td><a href="#/t/${esc(t.slug)}">${esc(t.name)}</a><div class="muted">${esc(t.slug)}</div></td><td data-label="Teams">${t.teams}</td><td data-label="Status">${t.archived ? 'Archived' : 'Open'}</td>
+          <td><details class="admin-action-menu"><summary aria-label="Actions for ${esc(t.name)}"><span aria-hidden="true">&#9776;</span> Actions</summary><div class="admin-action-items"><a href="#/t/${esc(t.slug)}/maestro">Maestro setup</a><a href="#/t/${esc(t.slug)}/teams">Manage teams</a><button class="secondary" data-act="pins" data-slug="${esc(t.slug)}">Change PINs</button>
           <button class="secondary" data-act="archive" data-slug="${esc(t.slug)}" data-archived="${t.archived}">${t.archived ? 'Reopen' : 'Archive'}</button>
-          <button class="danger" data-act="delete" data-slug="${esc(t.slug)}">Delete</button></td></tr>`).join('')}</table>` : '<p class="muted">None yet. Import one below.</p>'}
-      </div>
+          <button class="danger" data-act="delete" data-slug="${esc(t.slug)}">Delete tournament</button></div></details></td></tr>`).join('')}</tbody></table>` : '<p class="muted">None yet. Choose Import tournament from the menu to add one.</p>'}
+      </div>` : `
       <form class="card" id="import"><h2>Import a tournament</h2>
         <p class="muted">Choose the MAESTRO-generated OJS workbook, or both division workbooks together. Teams, awards and settings come from the files.</p>
         <input type="file" id="files" multiple required>
         <div class="row" style="align-items:flex-start">
-          <div style="flex:1"><label for="ja">Judge Advisor PIN</label><input type="text" id="ja" minlength="6" required autocomplete="off"><div class="muted">Full access, including awards.</div></div>
-          <div style="flex:1"><label for="judge">Judge PIN</label><input type="text" id="judge" minlength="6" required autocomplete="off"><div class="muted">Rubric scores and comments only.</div></div>
+          <div style="flex:1;min-width:12rem"><label for="ja">Judge Advisor PIN</label>${secretInput('ja', 'Judge Advisor PIN', 'minlength="6" required autocomplete="off"')}<div class="muted">Full access, including awards.</div></div>
+          <div style="flex:1;min-width:12rem"><label for="judge">Judge PIN</label>${secretInput('judge', 'judge PIN', 'minlength="6" required autocomplete="off"')}<div class="muted">Rubric scores and comments only.</div></div>
+          <div style="flex:1;min-width:12rem"><label for="emcee">Emcee PIN (optional)</label>${secretInput('emcee', 'emcee PIN', 'minlength="6" autocomplete="off"')}<div class="muted">Finalized closing ceremony only.</div></div>
         </div>
         <label><input type="checkbox" id="scores"> Also import scores already entered in the workbook</label>
         <p class="error" id="err"></p>
         <button>Import</button>
-      </form>`;
+      </form>`}`;
+    const closeNavigation = () => {
+      $('#admin-navigation')?.classList.remove('menu-open');
+      $('[data-admin-nav-toggle]')?.setAttribute('aria-expanded', 'false');
+    };
+    main.onkeydown = ev => {
+      if (ev.key !== 'Escape') return;
+      const navigation = $('#admin-navigation');
+      if (navigation?.classList.contains('menu-open')) { closeNavigation(); $('[data-admin-nav-toggle]').focus(); ev.preventDefault(); }
+      main.querySelectorAll('.admin-action-menu[open]').forEach(menu => { menu.open = false; menu.querySelector('summary').focus(); ev.preventDefault(); });
+    };
     main.onclick = async ev => {
+      const toggle = ev.target.closest('[data-admin-nav-toggle]');
+      if (toggle) {
+        const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+        toggle.setAttribute('aria-expanded', String(expanded));
+        toggle.closest('nav').classList.toggle('menu-open', expanded);
+        return;
+      }
+      if (!ev.target.closest('#admin-navigation') || ev.target.closest('#admin-links a')) closeNavigation();
+      main.querySelectorAll('.admin-action-menu[open]').forEach(menu => { if (!menu.contains(ev.target)) menu.open = false; });
       const b = ev.target.closest('button[data-act]');
       if (!b) return;
+      b.closest('details').open = false;
       const slug = b.dataset.slug;
       try {
         if (b.dataset.act === 'pins') {
-          const ja = prompt('New Judge Advisor PIN (6+ characters). Leave blank to keep it.') || null;
-          const judge = prompt('New judge PIN (6+ characters). Leave blank to keep it.') || null;
-          if (!ja && !judge) return;
-          await api('PUT', `/api/admin/tournaments/${slug}/pins`, { ja_pin: ja, judge_pin: judge });
-          toast('PINs changed. Everyone signed in to this tournament was signed out.');
+          changePins(slug);
+          return;
         } else if (b.dataset.act === 'archive') {
           await api('PUT', `/api/admin/tournaments/${slug}/archive`, { archived: b.dataset.archived !== '1' });
         } else if (b.dataset.act === 'delete') {
           if (prompt(`This permanently deletes every score for this tournament. Type ${slug} to confirm.`) !== slug) return;
           await api('DELETE', `/api/admin/tournaments/${slug}`);
         }
-        adminPage();
+        adminPage(section);
       } catch (e) { toast(e.message, true); }
     };
-    $('#import').onsubmit = async ev => {
+    if ($('#import')) $('#import').onsubmit = async ev => {
       ev.preventDefault();
       $('#err').textContent = '';
       try {
         const payload = await importPayload([...$('#files').files], $('#scores').checked);
-        payload.ja_pin = $('#ja').value; payload.judge_pin = $('#judge').value;
+        payload.ja_pin = $('#ja').value; payload.judge_pin = $('#judge').value; payload.emcee_pin = $('#emcee').value || null;
         const r = await api('POST', '/api/admin/tournaments', payload);
         toast(`Imported ${payload.teams.length} teams.`);
         location.hash = '#/t/' + r.slug;
       } catch (e) { $('#err').textContent = e.message; }
     };
+  }
+
+  function changePins(slug) {
+    if ($('#pin-dialog')) return;
+    const previousFocus = document.activeElement;
+    const dialog = document.createElement('dialog');
+    dialog.id = 'pin-dialog';
+    dialog.setAttribute('aria-labelledby', 'pin-dialog-title');
+    dialog.innerHTML = `<form><h2 id="pin-dialog-title">Change tournament PINs</h2><p>Use at least 6 characters. Leave a field blank to keep its current PIN.</p>
+      <label for="new-ja-pin">Judge Advisor PIN</label>${secretInput('new-ja-pin', 'Judge Advisor PIN', 'minlength="6" autocomplete="new-password"')}
+      <label for="new-judge-pin">Judge PIN</label>${secretInput('new-judge-pin', 'judge PIN', 'minlength="6" autocomplete="new-password"')}
+      <label for="new-emcee-pin">Emcee PIN</label>${secretInput('new-emcee-pin', 'emcee PIN', 'minlength="6" autocomplete="new-password"')}
+      <p class="muted">The emcee PIN opens only the finalized closing ceremony. Changing PINs signs everyone out of this tournament.</p>
+      <p class="error" role="alert" data-pin-error></p><div class="row"><button type="submit">Save PINs</button><button type="button" class="secondary" data-pin-cancel>Cancel</button></div></form>`;
+    document.body.append(dialog);
+    dialog.addEventListener('close', () => { dialog.remove(); previousFocus?.focus(); }, { once: true });
+    dialog.querySelector('[data-pin-cancel]').onclick = () => dialog.close();
+    dialog.querySelector('form').onsubmit = async ev => {
+      ev.preventDefault();
+      const body = { ja_pin: $('#new-ja-pin').value || null, judge_pin: $('#new-judge-pin').value || null, emcee_pin: $('#new-emcee-pin').value || null };
+      if (!Object.values(body).some(Boolean)) { dialog.close(); return; }
+      const submit = dialog.querySelector('[type=submit]');
+      submit.disabled = true;
+      dialog.querySelector('[data-pin-error]').textContent = '';
+      try {
+        await api('PUT', `/api/admin/tournaments/${slug}/pins`, body);
+        dialog.close();
+        toast('PINs changed. Everyone signed in to this tournament was signed out.');
+      } catch (e) { dialog.querySelector('[data-pin-error]').textContent = e.message; submit.disabled = false; }
+    };
+    dialog.showModal();
+    $('#new-ja-pin').focus();
   }
 
   /** Read OJS workbooks with browser-TOAST's reader and build the import request. */
@@ -255,9 +333,75 @@
   }
 
   // ------------------------------------------------------------ live tournament
+  // The emcee never loads tournament inputs, rankings, comments, or editing controls.
+  class Emcee {
+    constructor(slug) {
+      this.slug = slug;
+      this.isEmcee = true;
+      this.pending = new Map();
+    }
+    start() {
+      header('Closing ceremony');
+      $('#sync').hidden = true;
+      main.onchange = main.onkeydown = main.onpaste = main.oninput = null;
+      main.innerHTML = '<div class="card"><p>Checking the closing ceremony...</p></div>';
+      main.onclick = ev => {
+        if (ev.target.closest('[data-emcee-open]')) this.open();
+        if (ev.target.closest('[data-emcee-retry]')) this.tick();
+      };
+      this.tick();
+      this.timer = setInterval(() => this.tick(), POLL_MS);
+    }
+    stop() { this.stopped = true; clearInterval(this.timer); this.reader?.close(); }
+    setStatus() { $('#sync').hidden = true; }
+    render(message = '') {
+      if (this.stopped) return;
+      this.message = message;
+      main.innerHTML = `<div class="card"><h1>Closing ceremony</h1>${message ? `<p class="error" role="alert">${esc(message)}</p>` : '<p>The finalized closing ceremony is ready.</p>'}${this.script ? '<button data-emcee-open>Read closing ceremony</button>' : '<p class="muted">This page checks automatically. Keep it open.</p>'}<button class="secondary" data-emcee-retry>Check again</button></div>`;
+    }
+    open() {
+      if (!this.script || this.stopped || this.reader?.isOpen()) return;
+      this.reader = OjsReader.open(this.script.html, this.slug);
+    }
+    async tick() {
+      if (this.checking || this.stopped) return;
+      this.checking = true;
+      try {
+        const status = await api('GET', `/api/t/${this.slug}/ceremony/status`);
+        if (this.stopped) return;
+        header(status.name);
+        $('#sync').hidden = true;
+        if (!status.ready) {
+          this.script = null;
+          this.reader?.close();
+          this.render("The Judge Advisor hasn't finished the closing ceremony yet.");
+        } else if (this.script?.finalized_at !== status.finalized_at) {
+          // Close an older release before fetching its replacement. Keep reading position on this device.
+          if (this.reader?.isOpen()) { this.reader.close(); this.script = null; this.render('The Judge Advisor updated the ceremony. Loading the finalized script...'); return; }
+          const script = await api('GET', `/api/t/${this.slug}/ceremony`);
+          if (this.stopped) return;
+          this.script = script;
+          this.render();
+          this.open();
+        } else if (this.message) this.render();
+      } catch (e) {
+        if (this.stopped) return;
+        if (e.status === 401 || e.status === 403) {
+          this.stop(); saved.forget(); live = null; session = null;
+          toast(e.message, true); loginPage(this.slug);
+        } else if (e.status === 409) {
+          this.script = null; this.reader?.close(); this.render(e.message);
+        } else {
+          // A script already opened remains readable through a venue network outage.
+          this.render('Cannot check the ceremony. Reconnect to check whether the Judge Advisor has finalized it.');
+        }
+      } finally { this.checking = false; }
+    }
+  }
+
   const TABS = [
     ['results', 'Results & Rankings', 'ja'], ['robot', 'Robot Game', 'ja'], ['ip', 'Innovation Project', 'ja'], ['rd', 'Robot Design', 'ja'],
-    ['cv', 'Core Values', 'ja'], ['rooms', 'Judging Rooms', 'ja'], ['teams', 'Teams', 'ja'], ['pods', 'Pods', 'ja'], ['ceremony', 'Ceremony', 'ja'], ['activity', 'Activity', 'ja'],
+    ['cv', 'Core Values', 'ja'], ['rooms', 'Judging Rooms', 'ja'], ['teams', 'Teams', 'ja'], ['maestro', 'Maestro setup', 'ja'], ['pods', 'Pods', 'ja'], ['ceremony', 'Ceremony', 'ja'], ['activity', 'Activity', 'ja'],
     ['practice', 'Testing & Training', 'ja'], ['room', 'Judging', 'judge'],
   ];
   const RUBRIC = window.OjsRubric;
@@ -268,11 +412,12 @@
       this.pending = new Map();
       this.seq = 0;
       this.sort = { key: 'champRank', dir: 1 };
+      this.scheduleSort = { key: 'slot', dir: 1 };
       this.status = 'saved';
       this.storeKey = 'ojs-pending:' + slug;
       for (const p of JSON.parse(localStorage.getItem(this.storeKey) || '[]')) this.pending.set(p.team + '|' + p.field, { ...p, seq: ++this.seq });
     }
-    get isJa() { return session.role !== 'judge'; }
+    get isJa() { return ['admin', 'ja'].includes(session.role); }
     /** Judges get only their room. The Judge Advisor also opens a room's view from Judging Rooms (no tab of its own). */
     navTabs() { return TABS.filter(t => (this.isJa ? t[2] === 'ja' : t[2] === 'judge')); }
     async load() {
@@ -299,11 +444,12 @@
     /** Discard edits queued before the tournament was cleared (e.g. offline during training). */
     dropStale() {
       const gen = this.state.tournament.generation;
-      const stale = [...this.pending].filter(([, p]) => p.gen !== gen);
+      const versions = new Map(this.state.teams.map(t => [t.number, t.entry_version || 1]));
+      const stale = [...this.pending].filter(([, p]) => p.gen !== gen || versions.get(p.team) !== (p.entry_version || 1));
       if (!stale.length) return;
       stale.forEach(([k]) => this.pending.delete(k));
       this.persist();
-      toast(`${stale.length} change${stale.length === 1 ? '' : 's'} made on this device before the tournament was cleared ${stale.length === 1 ? 'was' : 'were'} discarded.`, true);
+      toast(`${stale.length} unsaved change${stale.length === 1 ? '' : 's'} discarded because the tournament was cleared, or the team was removed, reassigned, or re-added. Other pending edits are kept.`, true);
     }
     async reloadState() {
       this.state = await api('GET', `/api/t/${this.slug}/state`);
@@ -330,7 +476,7 @@
       for (const { team, field, value } of changes) {
         const key = team + '|' + field;
         if (value === (this.state.cells[key] ?? null)) this.pending.delete(key);
-        else this.pending.set(key, { team, field, value, base_rev: this.state.revs[key] ?? 0, gen: this.state.tournament.generation, seq: ++this.seq });
+        else this.pending.set(key, { team, field, value, entry_version: this.state.teams.find(t => t.number === team)?.entry_version || 1, base_rev: this.state.revs[key] ?? 0, gen: this.state.tournament.generation, seq: ++this.seq });
       }
       this.persist();
       if (!quiet) this.render();
@@ -342,13 +488,20 @@
       if (this.flushing) return;
       try {
         const ch = await api('GET', `/api/t/${this.slug}/changes?since=${this.state.rev}`);
-        if (ch.meta_rev !== this.state.meta_rev) { await this.reloadState(); return; }
+        const ceremonyChanged = ch.ceremony_finalized !== undefined && ch.ceremony_finalized !== this.state.tournament.ceremony_finalized;
+        if (ch.ceremony_finalized !== undefined) this.state.tournament.ceremony_finalized = ch.ceremony_finalized;
+        if (ch.meta_rev !== this.state.meta_rev) {
+          await this.reloadState();
+          if (ceremonyChanged && this.tab === 'ceremony') this.render(true);
+          return;
+        }
         if (ch.cells.length) {
           for (const c of ch.cells) this.applyServer(c);
           this.state.rev = ch.rev;
           this.saveState();
           this.render();
         } else this.state.rev = ch.rev;
+        if (ceremonyChanged && this.tab === 'ceremony') this.render(true);
         if (!this.pending.size) this.setStatus('saved');
       } catch (e) { this.handleError(e); }
     }
@@ -413,6 +566,7 @@
 
     // -------------------------------------------------------- rendering
     show(tab) {
+      this.menuOpen = false;
       const allowed = this.navTabs();
       this.tab = allowed.some(t => t[0] === tab) || (this.isJa && tab === 'room') ? tab : allowed[0][0];
       header(this.state.tournament.name);
@@ -421,6 +575,7 @@
       main.onkeydown = ev => this.onKey(ev);
       main.onpaste = ev => this.onPaste(ev);
       main.oninput = ev => this.onInput(ev);
+      main.onsubmit = ev => { if (ev.target.id === 'award-setup') { ev.preventDefault(); this.saveAwardSetup(ev.target); } };
       main.onclick = ev => this.onClick(ev);
       this.render(true);
       if (this.tab === 'activity') this.loadActivity();
@@ -428,16 +583,17 @@
     render(full = false) {
       if (!this.tab || !main.isConnected) return;
       // These tabs show a snapshot; background syncs must not wipe a preview or typed confirmation.
-      if (!full && ['ceremony', 'activity', 'practice'].includes(this.tab)) return;
+      if (!full && ['ceremony', 'activity', 'practice', 'maestro'].includes(this.tab)) return;
       // Keep the focused input and its unsaved text across re-renders.
       const a = document.activeElement;
       const focus = a?.dataset?.key || (a?.id && main.contains(a)) ? { selector: a.dataset.key ? `[data-key="${a.dataset.key}"]` : '#' + a.id, value: a.value, typing: a.value !== a.defaultValue, start: a.selectionStart, end: a.selectionEnd } : null;
       const scroll = $('.grid-wrap')?.scrollTop;
       const allowed = this.navTabs();
-      const divs = this.divisionList.length > 1 && !['room', 'rooms'].includes(this.tab) ? `<div class="divs">${this.divisionList.map(d => `<button class="${d === this.division ? '' : 'secondary'}" data-division="${d}">Division ${d.slice(1)}</button>`).join('')}</div>` : '';
+      const divs = this.divisionList.length > 1 && !['room', 'rooms', 'maestro'].includes(this.tab) ? `<div class="divs">${this.divisionList.map(d => `<button class="${d === this.division ? '' : 'secondary'}" data-division="${d}">Division ${d.slice(1)}</button>`).join('')}</div>` : '';
       const practice = this.state.tournament.practice ? `<div class="notice warn"><b>Practice data.</b> Random scores were added for testing and training. ${this.isJa ? 'Clear everything on the <a href="#/t/' + encodeURIComponent(this.slug) + '/practice">Testing &amp; Training</a> tab' : 'Ask the Judge Advisor to clear them'} before tournament day.</div>` : '';
       const body = practice + this['tab_' + this.tab]();
-      main.innerHTML = `<nav class="tabs">${allowed.map(([id, label]) => `<a href="#/t/${encodeURIComponent(this.slug)}/${id}" class="${id === this.tab || (id === 'rooms' && this.tab === 'room') ? 'on' : ''}">${label}</a>`).join('')}${divs}</nav>${body}`;
+      const currentLabel = allowed.find(([id]) => id === this.tab || (id === 'rooms' && this.tab === 'room'))?.[1] || 'Navigation';
+      main.innerHTML = `<nav class="tabs${this.menuOpen ? ' menu-open' : ''}" aria-label="Tournament pages"><button type="button" class="nav-toggle secondary" data-nav-toggle aria-expanded="${!!this.menuOpen}" aria-controls="tournament-links"><span aria-hidden="true">&#9776;</span><span>${esc(currentLabel)}</span></button><div class="nav-links" id="tournament-links">${allowed.map(([id, label]) => `<a href="#/t/${encodeURIComponent(this.slug)}/${id}" ${id === this.tab || (id === 'rooms' && this.tab === 'room') ? 'class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</div>${divs}</nav>${body}`;
       $('#sheet-panel')?.addEventListener('toggle', e => { this.sheet.open = e.target.open; });
       if (scroll !== undefined && !full) $('.grid-wrap') && ($('.grid-wrap').scrollTop = scroll);
       if (focus) {
@@ -515,6 +671,15 @@
         .catch(e => { delete el.dataset.saving; toast(e.message, true); });
     }
     onKey(ev) {
+      if (ev.key === 'Escape' && this.menuOpen) {
+        this.menuOpen = false;
+        $('.tabs')?.classList.remove('menu-open');
+        const toggle = $('[data-nav-toggle]');
+        toggle?.setAttribute('aria-expanded', 'false');
+        toggle?.focus();
+        ev.preventDefault();
+        return;
+      }
       if (ev.target.dataset?.rename && (ev.key === 'Enter' || ev.key === 'Escape')) {
         ev.preventDefault();
         if (ev.key === 'Escape') ev.target.value = ev.target.defaultValue;
@@ -557,6 +722,10 @@
       if (problems.length) toast(`${problems.length} not pasted (not valid here): ${problems.slice(0, 4).join('; ')}${problems.length > 4 ? '…' : ''}`, true);
     }
     onInput(ev) {
+      if (ev.target.closest('#award-setup')) {
+        $('#setup-status').textContent = 'Unsaved award changes.';
+        return;
+      }
       if (ev.target.id === 'sched-text') { this.schedText(ev.target.value); this.render(); return; }
       if (ev.target.id !== 'sheet-text') return;
       this.sheetText(ev.target.value);
@@ -608,7 +777,7 @@
           <div class="row" style="margin-top:.75rem"><label style="margin:0;font-weight:normal"><input type="checkbox" id="sheet-overwrite" ${sh.overwrite ? 'checked' : ''}> Replace scores that differ</label>
           <button data-sheet="apply" ${apply.length ? '' : 'disabled'}>Apply ${apply.length} score${apply.length === 1 ? '' : 's'}</button><button class="secondary" data-sheet="clear">Clear</button></div>`;
       }
-      return `<details class="card" id="sheet-panel" ${sh.open ? 'open' : ''}><summary><b>Paste from Google Sheets</b> <span class="muted">Copy the referees' rows, including the team number column, and paste them here. Row order doesn't matter, and both divisions can go in at once.</span></summary>
+      return `<details class="card" id="sheet-panel" ${sh.open ? 'open' : ''}><summary><b>Paste from Google Sheets</b></summary><p class="muted">Copy the referees' rows, including the team number column, and paste them here. Row order doesn't matter, and both divisions can go in at once.</p>
         <textarea id="sheet-text" rows="${sh.text ? 3 : 5}" placeholder="Paste here (Ctrl+V, or long-press then Paste)" style="margin-top:.75rem">${esc(sh.text)}</textarea>${body}</details>`;
     }
     sheetApply() {
@@ -621,6 +790,44 @@
       toast(`Applied ${apply.length} score${apply.length === 1 ? '' : 's'} from the sheet.`);
     }
     onClick(ev) {
+      const scheduleHeading = ev.target.closest('[data-schedule-sort]');
+      if (scheduleHeading) {
+        const key = scheduleHeading.dataset.scheduleSort;
+        this.scheduleSort = { key, dir: this.scheduleSort.key === key ? -this.scheduleSort.dir : 1 };
+        this.render(true);
+        main.querySelector(`[data-schedule-sort="${key}"]`)?.focus();
+        return;
+      }
+      const removeTeam = ev.target.closest('[data-delete-team]');
+      if (removeTeam) { this.openDeleteTeam(Number(removeTeam.dataset.deleteTeam)); return; }
+      if (ev.target.closest('[data-add-team]')) { this.openAddTeam(); return; }
+      if (ev.target.closest('[data-reload-setup]')) {
+        this.reloadState().then(() => this.render(true)).catch(e => toast(e.message, true));
+        return;
+      }
+      const publish = ev.target.closest('[data-finalize-ceremony]');
+      if (publish) { this.finalizeCeremony(publish); return; }
+      const withdraw = ev.target.closest('[data-withdraw-ceremony]');
+      if (withdraw) {
+        withdraw.disabled = true;
+        api('DELETE', `/api/t/${this.slug}/ceremony`).then(() => {
+          this.state.tournament.ceremony_finalized = false;
+          this.render(true); toast('Ceremony withdrawn from emcee access.');
+        }).catch(e => { toast(e.message, true); withdraw.disabled = false; });
+        return;
+      }
+      const menu = ev.target.closest('[data-nav-toggle]');
+      if (menu) {
+        this.menuOpen = !this.menuOpen;
+        menu.setAttribute('aria-expanded', String(this.menuOpen));
+        menu.closest('.tabs').classList.toggle('menu-open', this.menuOpen);
+        return;
+      }
+      if (ev.target.closest('.nav-links a')) {
+        this.menuOpen = false;
+        $('.tabs')?.classList.remove('menu-open');
+        $('[data-nav-toggle]')?.setAttribute('aria-expanded', 'false');
+      }
       const d = ev.target.closest('[data-division]');
       if (d) { this.division = d.dataset.division; this.render(true); return; }
       if (ev.target.closest('[data-refresh]')) { this.render(true); return; }
@@ -826,8 +1033,26 @@
         ${RUBRIC.CANDIDATES.map(([f, name, desc]) => `<label class="cand"><input type="checkbox" data-key="${n}|${f}" data-field="${f}" ${this.value(n + '|' + f) ? 'checked' : ''}>
           <span><b>${name}</b> <span class="muted">${esc(desc)}</span></span></label>`).join('')}</section>`;
     }
+    scheduleTeams() {
+      const { key, dir } = this.scheduleSort;
+      return [...this.state.teams].sort((a, b) => {
+        let comparison;
+        if (key === 'slot') {
+          const x = SheetPaste.timeKey(a.slot), y = SheetPaste.timeKey(b.slot);
+          // Unscheduled teams stay at the bottom in either direction.
+          if (x === Infinity || y === Infinity) return (x === y ? a.number - b.number : x === Infinity ? 1 : -1);
+          comparison = x - y;
+        } else if (key === 'number') comparison = a.number - b.number;
+        else comparison = String(a[key] ?? '').localeCompare(String(b[key] ?? ''), undefined, { numeric: true, sensitivity: 'base' });
+        return comparison * dir || a.number - b.number;
+      });
+    }
     tab_rooms() {
-      const teams = [...this.state.teams].sort((a, b) => a.number - b.number);
+      const teams = this.scheduleTeams();
+      const heading = (key, label, cls = '') => {
+        const active = this.scheduleSort.key === key, ascending = this.scheduleSort.dir > 0;
+        return `<th scope="col" class="${cls}" aria-sort="${active ? (ascending ? 'ascending' : 'descending') : 'none'}"><button type="button" class="schedule-sort" data-schedule-sort="${key}">${label}${active ? (ascending ? ' ?' : ' ?') : ''}</button></th>`;
+      };
       const rooms = new Map();
       for (const t of this.roomTeams(null)) if (t.room) (rooms.get(t.room) || rooms.set(t.room, []).get(t.room)).push(t);
       const summary = rooms.size ? `<table class="plain"><tr><th>Room</th><th>Teams</th><th>Times</th><th>Rubric scores</th><th>Exceeds comments needed</th><th>Feedback written</th><th></th></tr>
@@ -853,7 +1078,7 @@
           ${this.scheduleSample()}
           <p class="muted">Columns can be in any order, a header row is fine, and other columns (team name, division) are ignored. Times can be written 9:00, 9:00 AM or 0900. A grid also works: room names across the top, times down the left side, team numbers in the cells.</p>
           <textarea id="sched-text" rows="6" placeholder="Paste the schedule here">${esc(this.sched.text)}</textarea>${preview}</details>
-        <div class="grid-wrap"><table class="grid"><thead><tr><th>Team #</th><th class="name">Team Name</th>${multi ? '<th>Division</th>' : ''}<th class="name">Judging room</th><th>Time</th></tr></thead><tbody>
+        <div class="grid-wrap"><table class="grid"><thead><tr>${heading('number', 'Team #')}${heading('name', 'Team Name', 'name')}${multi ? heading('division', 'Division') : ''}${heading('room', 'Judging room', 'name')}${heading('slot', 'Time')}</tr></thead><tbody>
         ${teams.map(t => `<tr><td class="num">${t.number}</td><td class="name">${esc(t.name)}</td>${multi ? `<td>${esc(t.division.replace('D', 'Division '))}</td>` : ''}
           <td class="name"><input class="cell text room-in" id="room-${t.number}" data-sched-team="${t.number}" value="${esc(t.room)}" list="room-names" maxlength="40" autocomplete="off" aria-label="Team ${t.number} judging room"></td>
           <td><input class="cell wide" id="slot-${t.number}" data-sched-team="${t.number}" value="${esc(t.slot)}" maxlength="20" autocomplete="off" inputmode="text" aria-label="Team ${t.number} judging time"></td></tr>`).join('')}
@@ -891,12 +1116,126 @@
         this.render(true);
       } catch (e) { toast(offlineError(e) ? 'Setting the schedule needs a connection.' : e.message, true); }
     }
+    openAddTeam() {
+      if (session.role !== 'admin' || $('#add-team-dialog')) return;
+      const previousFocus = document.activeElement;
+      const dialog = document.createElement('dialog');
+      dialog.id = 'add-team-dialog';
+      dialog.className = 'management-dialog';
+      dialog.setAttribute('aria-labelledby', 'add-team-title');
+      const divisions = [...new Set([...this.divisionList, ...(this.state.tournament.config.INFO.ojs_files || []).map(f => f.division || '')])].sort();
+      dialog.innerHTML = `<form><h2 id="add-team-title">Add team</h2><p>New teams start with blank scores.</p>
+        <label for="add-number">Team number</label><input id="add-number" type="number" min="1" step="1" required inputmode="numeric">
+        <label for="add-name">Team name</label><input id="add-name" type="text" maxlength="120" required>
+        <label for="add-division">Division</label><select id="add-division">${divisions.map(d => `<option value="${esc(d)}" ${d === this.division ? 'selected' : ''}>${d ? 'Division ' + esc(d.slice(1)) : 'Tournament'}</option>`).join('')}</select>
+        <details><summary>Coach and judging assignment (optional)</summary>
+          <label for="add-coach">Coach</label><input id="add-coach" type="text" maxlength="120">
+          <label for="add-room">Judging room</label><input id="add-room" type="text" maxlength="40">
+          <label for="add-slot">Judging time</label><input id="add-slot" type="text" maxlength="20" placeholder="9:30 AM">
+          <label for="add-pod">Pod</label><input id="add-pod" type="number" min="1" step="1" inputmode="numeric">
+        </details><p class="error" role="alert" data-add-error></p><div class="row"><button type="submit">Add team</button><button type="button" class="secondary" data-add-cancel>Cancel</button></div></form>`;
+      document.body.append(dialog);
+      const cleanup = () => { if (dialog.isConnected) { dialog.remove(); previousFocus?.focus(); } };
+      dialog.addEventListener('close', cleanup, { once: true });
+      dialog.querySelector('[data-add-cancel]').onclick = () => { dialog.close(); cleanup(); };
+      dialog.querySelector('form').onsubmit = async ev => {
+        ev.preventDefault();
+        const submit = dialog.querySelector('[type=submit]');
+        submit.disabled = true;
+        const body = { number: Number($('#add-number').value), name: $('#add-name').value.trim(), division: $('#add-division').value, coach: $('#add-coach').value.trim(), room: $('#add-room').value.trim(), slot: $('#add-slot').value.trim(), pod: $('#add-pod').value ? Number($('#add-pod').value) : null };
+        try {
+          await api('POST', `/api/t/${this.slug}/teams`, body);
+          dialog.close();
+          cleanup();
+          this.division = body.division;
+          await this.reloadState();
+          this.render(true);
+          toast(`Added team ${body.number}. Connected devices will update automatically.`);
+        } catch (e) { dialog.querySelector('[data-add-error]').textContent = offlineError(e) ? 'Adding a team needs a connection. Reconnect and try again.' : e.message; submit.disabled = false; }
+      };
+      dialog.showModal();
+      $('#add-number').focus();
+    }
+    tab_maestro() {
+      const cfg = this.state.tournament.config;
+      const cards = cfg.AWARDS.filter(a => a.ID !== 'ADV').map(a => {
+        const scopes = cfg.INFO.using_divisions && a.DivAwd ? [['D1_count', 'Division 1'], ['D2_count', 'Division 2']] : [['TournCount', 'Tournament-wide']];
+        return `<details class="card award-editor" data-award-id="${esc(a.ID)}"><summary><b>${esc(a.Name || a.ID)}</b><span class="muted">${scopes.map(([k, label]) => `${label}: ${a[k] || 0}`).join(' / ')}</span></summary>
+          <div class="allocation-counts">${scopes.map(([k, label]) => `<label>${label}<input type="number" min="0" max="400" step="1" required inputmode="numeric" data-award-count="${k}" value="${a[k] || 0}"></label>`).join('')}</div>
+          ${a.ID === 'P_AWD_RG' ? '<p class="muted">Recipients are calculated from robot game rankings.</p>' : `<details><summary>Place labels</summary><p class="muted">One label per line, first place first. Add a label for each additional place. Assigned labels cannot be removed or renamed.</p><textarea rows="4" data-award-labels aria-label="${esc(a.Name || a.ID)} place labels">${esc((a.Labels || []).join('\n'))}</textarea></details>`}</details>`;
+      }).join('');
+      return `<div class="card"><h1>Maestro setup</h1><p>Manage ${esc(this.state.tournament.name)} directly. Changes reach connected OJS devices automatically and require finalizing the ceremony again.</p><a href="#/t/${encodeURIComponent(this.slug)}/teams">Manage teams${session.role === 'admin' ? ' and add a team' : ''}</a></div>
+        <form id="award-setup" data-meta-rev="${this.state.meta_rev}"><h2>Award allocations</h2><p class="muted">Open an award to change its counts. Existing scores and award recipients are kept. Saving needs a connection.</p><div class="row setup-actions"><button type="submit">Save award allocations</button><button type="button" class="secondary" data-reload-setup>Discard edits and reload</button><span id="setup-status" role="status"></span></div>${cards}</form>`;
+    }
+    async saveAwardSetup(form) {
+      const button = form.querySelector('[type=submit]');
+      button.disabled = true;
+      const body = {
+        source_meta_rev: Number(form.dataset.metaRev),
+        awards: [...form.querySelectorAll('[data-award-id]')].map(card => {
+          const labels = card.querySelector('[data-award-labels]');
+          return { id: card.dataset.awardId, counts: Object.fromEntries([...card.querySelectorAll('[data-award-count]')].map(input => [input.dataset.awardCount, Number(input.value)])), ...(labels ? { labels: labels.value.trim() ? labels.value.trim().split(/\r?\n/) : [] } : {}) };
+        }),
+      };
+      try {
+        await api('PUT', `/api/t/${this.slug}/awards`, body);
+        await this.reloadState();
+        this.render(true);
+        toast('Award allocations saved. Connected devices will update automatically.');
+      } catch (e) {
+        form.querySelector('#setup-status').textContent = offlineError(e) ? 'Saving award allocations needs a connection. Your edits are still here; reconnect and try again.' : e.message;
+        button.disabled = false;
+      }
+    }
+    teamHasData(number) {
+      return Object.entries(this.merged().cells).some(([key, value]) => key.startsWith(number + '|') && value !== null && value !== undefined && value !== '');
+    }
+    openDeleteTeam(number) {
+      if (session.role !== 'admin' || $('#delete-team-dialog')) return;
+      const team = this.state.teams.find(t => t.number === number);
+      if (!team) return;
+      if (this.teamHasData(number) || [...this.pending.values()].some(p => p.team === number)) {
+        toast('Only teams with no entered data or pending edits can be deleted.', true); return;
+      }
+      const previousFocus = document.activeElement;
+      const dialog = document.createElement('dialog');
+      dialog.id = 'delete-team-dialog';
+      dialog.className = 'management-dialog';
+      dialog.setAttribute('aria-labelledby', 'delete-team-title');
+      dialog.innerHTML = `<form><h2 id="delete-team-title">Delete team ${number}?</h2><p><b>${esc(team.name)}</b> will be removed from ${esc(this.state.tournament.name)}, including its roster and judging assignment. Other teams and their data are kept.</p><p>Only a team with no entered data can be deleted. The ceremony will need finalizing again.</p><label for="delete-team-confirm">Type ${number} to confirm</label><input id="delete-team-confirm" type="text" inputmode="numeric" required autocomplete="off" pattern="${number}"><p class="error" role="alert" data-delete-error></p><div class="row"><button type="submit" class="danger">Delete team</button><button type="button" class="secondary" data-delete-cancel>Cancel</button></div></form>`;
+      document.body.append(dialog);
+      const cleanup = () => { if (dialog.isConnected) { dialog.remove(); previousFocus?.focus(); } };
+      dialog.addEventListener('close', cleanup, { once: true });
+      dialog.querySelector('[data-delete-cancel]').onclick = () => { dialog.close(); cleanup(); };
+      dialog.querySelector('form').onsubmit = async ev => {
+        ev.preventDefault();
+        if ($('#delete-team-confirm').value !== String(number)) return;
+        const button = dialog.querySelector('[type=submit]');
+        button.disabled = true;
+        let deleted = false;
+        try {
+          await api('DELETE', `/api/t/${this.slug}/teams/${number}`, { confirm_number: number, entry_version: team.entry_version || 1 });
+          deleted = true;
+          dialog.close(); cleanup();
+          await this.reloadState();
+          this.render(true);
+          toast(`Deleted team ${number}. Other teams and their data are unchanged.`);
+        } catch (e) {
+          if (deleted) toast('The team was deleted. Reload the tournament to refresh the roster.', true);
+          else if (dialog.isConnected) { dialog.querySelector('[data-delete-error]').textContent = offlineError(e) ? 'Deleting a team needs a connection. Reconnect and try again.' : e.message; button.disabled = false; }
+          else toast(e.message, true);
+        }
+      };
+      dialog.showModal();
+      $('#delete-team-confirm').focus();
+    }
     tab_teams() {
-      return `<div class="card"><label><input type="checkbox" id="dual" ${this.state.tournament.dual_emcee ? 'checked' : ''}> Two emcees</label><p class="muted">Alternates shading in the closing ceremony script so two emcees can read it.</p></div>
+      const admin = session.role === 'admin';
+      return `<div class="card row">${admin ? '<button data-add-team>Add team</button>' : ''}<a href="#/t/${encodeURIComponent(this.slug)}/maestro">Edit award allocations</a></div><div class="card"><label><input type="checkbox" id="dual" ${this.state.tournament.dual_emcee ? 'checked' : ''}> Two emcees</label><p class="muted">Alternates shading in the closing ceremony script so two emcees can read it.</p></div>
         <div class="notice good"><b>To rename a team</b>, edit its name below and press Enter (or tap elsewhere). Esc undoes an edit you haven't saved. The new name is used everywhere, including the closing ceremony, and is recorded on the Activity tab.${this.divisionList.length > 1 ? ' Use the division buttons to see the other division\'s teams.' : ''}</div>
-        <div class="grid-wrap"><table class="grid"><thead><tr><th>Team #</th><th class="name">Team Name (editable)</th><th class="name">Coach</th><th>Pod</th></tr></thead><tbody>
-        ${this.teamRows().map(r => `<tr><td class="num">${r.team.number}</td><td class="name"><input class="cell text" id="rename-${r.team.number}" data-rename="${r.team.number}" value="${esc(r.team.name)}" maxlength="120" autocomplete="off" aria-label="Team ${r.team.number} name"></td><td class="name">${esc(r.team.coach)}</td><td>${r.team.pod ?? ''}</td></tr>`).join('')}
-        </tbody></table></div><p class="muted">This replaces the OJS Change Team Name macro. Changing team numbers, or adding or removing teams, still needs state leadership.</p>`;
+        <div class="grid-wrap"><table class="grid"><thead><tr><th>Team #</th><th class="name">Team Name (editable)</th><th class="name">Coach</th><th>Pod</th>${admin ? '<th class="team-actions">Delete</th>' : ''}</tr></thead><tbody>
+        ${this.teamRows().map(r => `<tr><td class="num">${r.team.number}</td><td class="name"><input class="cell text" id="rename-${r.team.number}" data-rename="${r.team.number}" value="${esc(r.team.name)}" maxlength="120" autocomplete="off" aria-label="Team ${r.team.number} name"></td><td class="name">${esc(r.team.coach)}</td><td>${r.team.pod ?? ''}</td>${admin ? `<td class="team-actions"><button type="button" class="danger" data-delete-team="${r.team.number}" ${this.teamHasData(r.team.number) ? 'disabled title="This team has entered data and cannot be deleted."' : ''} aria-label="Delete team ${r.team.number}">Delete</button></td>` : ''}</tr>`).join('')}
+        </tbody></table></div>${admin ? '<p class="muted">Added teams start with blank scores. Existing scores and assignments are preserved.</p>' : ''}`;
     }
     tab_pods() {
       const pods = C.podAnalysis(this.rows());
@@ -972,6 +1311,30 @@
       if (warnings.length) html += `<div class="notice warn"><b>Warnings</b><ul>${warnings.map(m => `<li>${esc(m)}</li>`).join('')}</ul></div>`;
       return html;
     }
+    async finalizeCeremony(button) {
+      const confirmedMissing = $('#yes')?.value.trim() === 'YES';
+      const reviewedMissing = JSON.stringify(this.ceremony?.validation.missing);
+      button.disabled = true;
+      try {
+        await this.flush();
+        if (this.pending.size) throw new Error('Wait until all changes have been saved before finalizing.');
+        await this.reloadState();
+        if (this.pending.size || this.tab !== 'ceremony') throw new Error('Return to Ceremony and check again before finalizing.');
+        const result = Toast.processBooks(C.toastBooks(this.state, C.computeAll(this.state)));
+        const v = result.validation;
+        if (v.errors.length || !result.outputs) throw new Error('The ceremony is not ready. Check and resolve the ceremony report first.');
+        if (v.missing.length && (!confirmedMissing || JSON.stringify(v.missing) !== reviewedMissing)) throw new Error('Check the missing awards and type YES to confirm them before finalizing.');
+        await api('PUT', `/api/t/${this.slug}/ceremony`, {
+          html: result.outputs.script, name: result.names.script,
+          source_rev: this.state.rev, source_meta_rev: this.state.meta_rev,
+          generation: this.state.tournament.generation,
+        });
+        this.state.tournament.ceremony_finalized = true;
+        this.saveState();
+        this.render(true);
+        toast('Closing ceremony finalized. The emcee can read it now.');
+      } catch (e) { this.render(true); toast(e.message, true); }
+    }
     tab_ceremony() {
       let result;
       try { result = Toast.processBooks(C.toastBooks(this.merged(), this.compute())); } catch (e) { result = { validation: { errors: [e.message], warnings: [], missing: [] } }; }
@@ -979,10 +1342,11 @@
       this.ceremony = result;
       const ready = !v.errors.length && result.outputs;
       return `<div class="row" style="margin-bottom:1rem"><button class="secondary" data-refresh>Check again</button><span class="muted">Checks use the scores as they are right now.</span></div>
+        <div class="notice ${this.state.tournament.ceremony_finalized ? 'good' : 'warn'}">${this.state.tournament.ceremony_finalized ? '<b>Finalized for the emcee.</b> <button class="secondary" data-withdraw-ceremony>Withdraw from emcee</button>' : '<b>The emcee is waiting.</b> Finalize the checked ceremony below to make it available through the emcee PIN.'}<p>Changes to scores, awards, team names, or settings require finalizing again.</p></div>
         ${this.ceremonyReport(v)}
         ${ready ? `<div class="card">${v.missing.length ? `<label for="yes">Type YES to confirm the awards listed above are intentionally not given</label><input type="text" id="yes" autocomplete="off" style="max-width:10rem">` : '<div class="notice good">Everything checks out.</div>'}
-          <div class="row" style="margin-top:1rem"><button data-out="script" class="secondary">Preview ceremony</button><button data-out="script" data-download>Download ceremony</button>
-          <button data-out="summary" class="secondary">Preview summary</button><button data-out="summary" data-download>Download summary</button></div></div>
+          <p class="muted">Tablet reader: pinch or use A- / A+ to resize text. Lock controls before handing the tablet to the emcee. Each tablet keeps its own reading position.</p><div class="row" style="margin-top:1rem"><button data-out="script" class="secondary">Open script viewer</button><button data-out="script" data-download>Download ceremony</button>
+          <button data-out="summary" class="secondary">Preview summary</button><button data-out="summary" data-download>Download summary</button><button data-finalize-ceremony>Finalize for emcee</button></div></div>
           <iframe class="preview" id="preview" title="Preview" hidden></iframe>` : ''}`;
     }
     async loadActivity() {
@@ -1042,6 +1406,8 @@
       a.download = live.ceremony.names[b.dataset.out];
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } else if (b.dataset.out === 'script') {
+      OjsReader.open(html, live.slug);
     } else {
       const frame = $('#preview');
       frame.hidden = false;

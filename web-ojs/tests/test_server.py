@@ -3,6 +3,7 @@
     workspace/web-ojs-venv/Scripts/python.exe -m unittest web-ojs/tests/test_server.py
 """
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -193,9 +194,276 @@ class ServerTest(unittest.TestCase):
         old.close()
         conn = self.app.connect()
         columns = {r["name"] for r in conn.execute("pragma table_info(tournaments)")}
-        self.assertTrue({"generation", "practice"} <= columns)
-        self.assertTrue({"room", "slot"} <= {r["name"] for r in conn.execute("pragma table_info(teams)")})
+        self.assertTrue({"generation", "practice", "emcee_pin"} <= columns)
+        self.assertTrue({"room", "slot", "entry_version"} <= {r["name"] for r in conn.execute("pragma table_info(teams)")})
         self.app.db = conn
+
+    def enable_emcee(self):
+        self.assertEqual(self.admin.put(f"/api/admin/tournaments/{self.slug}/pins", headers=H, json={"emcee_pin": "333333"}).status_code, 200)
+        return self.login("333333")[0]
+
+    def remove_team(self, client, number=202, version=1, confirm=None):
+        return client.request('DELETE', f'/api/t/{self.slug}/teams/{number}', headers=H, json={"confirm_number": number if confirm is None else confirm, "entry_version": version})
+
+    def test_delete_blank_team_in_scored_tournament(self):
+        ja, _ = self.login("111111")
+        self.assertEqual(ja.put(f"/api/t/{self.slug}/ceremony", headers=H, json=self.publication(ja)).status_code, 200)
+        before = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(before["cells"]["101|RG1"], 200)
+        removed = self.remove_team(self.admin)
+        self.assertEqual(removed.status_code, 200, removed.text)
+        after = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(after["cells"], before["cells"])
+        self.assertEqual(after["rev"], before["rev"])
+        self.assertEqual([t["number"] for t in after["teams"]], [101])
+        self.assertGreater(after["meta_rev"], before["meta_rev"])
+        self.assertFalse(after["tournament"]["ceremony_finalized"])
+        event = next(x for x in ja.get(f"/api/t/{self.slug}/audit").json() if x['field'] == 'TEAM_DELETED')
+        self.assertEqual(json.loads(event['old'])['name'], 'Bravo')
+        self.assertEqual(self.remove_team(self.admin).status_code, 404)
+
+    def test_deletion_blocks_any_entered_data_including_zero(self):
+        ja, _ = self.login("111111")
+        cases = [('RG1', 0), ('IP0', 0), ('GP1', 0), ('NOTE', 'Note'), ('IPC', 'Comment'), ('CVG', 'Feedback'), ('AWARD', 'Champions 2nd Place'), ('ADV', 'No'), ('CANDB', 'Yes')]
+        for field, value in cases:
+            self.assertEqual(self.put(ja, {"team": 202, "field": field, "value": value}).status_code, 200)
+            state = ja.get(f"/api/t/{self.slug}/state").json()
+            blocked = self.remove_team(self.admin)
+            self.assertEqual(blocked.status_code, 409, field)
+            self.assertIn('entered data', blocked.json()['detail'])
+            self.assertEqual(ja.get(f"/api/t/{self.slug}/state").json(), state)
+            self.assertEqual(self.put(ja, {"team": 202, "field": field, "value": None}).status_code, 200)
+        self.assertEqual(self.remove_team(self.admin).status_code, 200)
+        self.assertFalse(self.app.db.execute('select 1 from cells where slug=? and team=202', (self.slug,)).fetchone())
+
+    def test_deletion_permissions_confirmation_and_archive(self):
+        emcee = self.enable_emcee()
+        ja, _ = self.login("111111")
+        judge, _ = self.login("222222")
+        for client in (emcee, judge, ja):
+            self.assertEqual(self.remove_team(client).status_code, 403)
+        self.assertEqual(self.remove_team(self.admin, confirm=101).status_code, 400)
+        self.assertEqual(self.admin.put(f"/api/admin/tournaments/{self.slug}/archive", headers=H, json={'archived': True}).status_code, 200)
+        self.assertEqual(self.remove_team(self.admin).status_code, 409)
+
+    def test_readding_number_rejects_old_edits_and_old_delete(self):
+        ja, _ = self.login("111111")
+        self.assertEqual(self.remove_team(self.admin).status_code, 200)
+        # A queued score for a now-removed team requests a refresh, never recreates it.
+        self.assertEqual(self.put(ja, {'team': 202, 'field': 'RG1', 'value': 123}).status_code, 409)
+        added = self.admin.post(f"/api/t/{self.slug}/teams", headers=H, json={'number': 202, 'name': 'Replacement', 'division': 'D2'})
+        self.assertEqual(added.status_code, 200)
+        self.assertEqual(added.json()['team']['entry_version'], 2)
+        self.assertEqual(self.remove_team(self.admin).status_code, 409)
+        # The entire stale batch is refused; another team's queued edit can then be retried alone.
+        stale = [{'team': 101, 'field': 'RG1', 'value': 201, 'entry_version': 1}, {'team': 202, 'field': 'RG1', 'value': 123, 'entry_version': 1}]
+        self.assertEqual(self.put(ja, *stale).status_code, 409)
+        state = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(state['cells']['101|RG1'], 200)
+        self.assertNotIn('202|RG1', state['cells'])
+        self.assertEqual(self.put(ja, stale[0]).status_code, 200)
+        self.assertEqual(self.put(ja, {'team': 202, 'field': 'RG1', 'value': 124, 'entry_version': 2}).status_code, 200)
+        self.assertEqual(self.remove_team(self.admin, version=2).status_code, 409)
+        self.assertEqual(self.put(ja, {'team': 202, 'field': 'RG1', 'value': None, 'entry_version': 2}).status_code, 200)
+        self.assertEqual(self.remove_team(self.admin, version=2).status_code, 200)
+        again = self.admin.post(f"/api/t/{self.slug}/teams", headers=H, json={'number': 202, 'name': 'Third entry', 'division': 'D2'})
+        self.assertEqual(again.json()['team']['entry_version'], 3)
+
+    def setup_awards(self, client, awards, revision=None):
+        if revision is None:
+            revision = client.get(f"/api/t/{self.slug}/state").json()["meta_rev"]
+        return client.put(f"/api/t/{self.slug}/awards", headers=H, json={"source_meta_rev": revision, "awards": awards})
+
+    def test_add_team_preserves_scores_and_syncs_room_clients(self):
+        ja, _ = self.login("111111")
+        judge, _ = self.login("222222")
+        self.schedule(ja, [{"team": 101, "room": "Room A"}])
+        self.assertEqual(judge.put(f"/api/t/{self.slug}/myroom", headers=H, json={"room": "Room A"}).status_code, 200)
+        before = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(ja.put(f"/api/t/{self.slug}/ceremony", headers=H, json=self.publication(ja)).status_code, 200)
+        body = {"number": 303, "name": "  New Robots  ", "coach": " Coach ", "division": "D1", "room": "Room A", "slot": "10:00", "pod": 2}
+        added = self.admin.post(f"/api/t/{self.slug}/teams", headers=H, json=body)
+        self.assertEqual(added.status_code, 200, added.text)
+        self.assertEqual(added.json()["team"]["name"], "New Robots")
+        after = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(after["cells"], before["cells"])
+        self.assertEqual(after["rev"], before["rev"])
+        self.assertGreater(after["meta_rev"], before["meta_rev"])
+        self.assertFalse(after["tournament"]["ceremony_finalized"])
+        self.assertEqual({t["number"] for t in judge.get(f"/api/t/{self.slug}/state").json()["teams"]}, {101, 303})
+        self.assertEqual(self.admin.post(f"/api/t/{self.slug}/teams", headers=H, json=body).status_code, 409)
+        self.assertEqual(len(ja.get(f"/api/t/{self.slug}/state").json()["teams"]), 3)
+
+    def test_management_permissions_and_team_validation(self):
+        emcee = self.enable_emcee()
+        ja, _ = self.login("111111")
+        judge, _ = self.login("222222")
+        body = {"number": 303, "name": "New", "division": "D1"}
+        for client in (emcee, judge):
+            self.assertEqual(client.post(f"/api/t/{self.slug}/teams", headers=H, json=body).status_code, 403)
+            self.assertEqual(self.setup_awards(client, [{"id": "J_AWD_CHAMP", "counts": {"D1_count": 2}}], 0).status_code, 403)
+        self.assertEqual(ja.post(f"/api/t/{self.slug}/teams", headers=H, json=body).status_code, 403)
+        self.assertEqual(len(ja.get(f"/api/t/{self.slug}/state").json()["teams"]), 2)
+        for patch in ({"name": " "}, {"division": ""}, {"division": "D3"}, {"number": 0}, {"number": True}, {"pod": 0}):
+            r = self.admin.post(f"/api/t/{self.slug}/teams", headers=H, json={**body, **patch})
+            self.assertIn(r.status_code, (400, 422), patch)
+
+    def test_awards_increase_updates_dropdown_without_losing_assignments(self):
+        ja, _ = self.login("111111")
+        self.put(ja, {"team": 101, "field": "AWARD", "value": "Champions 1st Place"})
+        before = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(ja.put(f"/api/t/{self.slug}/ceremony", headers=H, json=self.publication(ja)).status_code, 200)
+        r = self.setup_awards(ja, [{"id": "J_AWD_CHAMP", "counts": {"D1_count": 2}}])
+        self.assertEqual(r.status_code, 200, r.text)
+        after = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(after["cells"], before["cells"])
+        self.assertFalse(after["tournament"]["ceremony_finalized"])
+        self.assertGreater(after["meta_rev"], before["meta_rev"])
+        config = after["tournament"]["config"]
+        self.assertIn("Champions 2nd Place", self.app.award_labels(config, "D1"))
+        self.assertEqual(config["AWARDS"][0]["ScriptTagD1"], "A")
+        self.assertEqual(config["INFO"], before["tournament"]["config"]["INFO"])
+        self.assertEqual(self.put(ja, {"team": 101, "field": "AWARD", "value": "Champions 2nd Place"}).status_code, 200)
+
+    def test_award_setup_conflicts_and_atomic_validation(self):
+        ja, _ = self.login("111111")
+        old = ja.get(f"/api/t/{self.slug}/state").json()
+        valid = {"id": "J_AWD_CHAMP", "counts": {"D1_count": 2}}
+        bad_changes = [
+            {"id": "missing", "counts": {"D1_count": 2}},
+            {"id": "J_AWD_CHAMP", "counts": {"TournCount": 2}},
+            {"id": "J_AWD_CHAMP", "counts": {"D1_count": -1}},
+            {"id": "J_AWD_CHAMP", "counts": {"D1_count": 3}},
+            {"id": "J_AWD_CHAMP", "counts": {"D1_count": 2}, "labels": ["same", "same"]},
+            {"id": "J_AWD_CHAMP", "counts": {"D1_count": True}},
+        ]
+        for change in bad_changes:
+            response = self.setup_awards(ja, [change])
+            self.assertIn(response.status_code, (400, 422), response.text)
+        self.assertEqual(self.setup_awards(ja, [valid, {"id": "missing", "counts": {"TournCount": 1}}]).status_code, 400)
+        after = ja.get(f"/api/t/{self.slug}/state").json()
+        self.assertEqual(after["tournament"]["config"], old["tournament"]["config"])
+        self.assertEqual(after["meta_rev"], old["meta_rev"])
+        self.assertEqual(self.setup_awards(ja, [valid]).status_code, 200)
+        self.assertEqual(self.setup_awards(ja, [{"id": "J_AWD_CHAMP", "counts": {"D1_count": 0}}], old["meta_rev"]).status_code, 409)
+
+    def test_allocations_cannot_orphan_assigned_awards(self):
+        ja, _ = self.login("111111")
+        self.put(ja, {"team": 202, "field": "AWARD", "value": "Champions 2nd Place"})
+        reduced = {"id": "J_AWD_CHAMP", "counts": {"D2_count": 1}}
+        self.assertEqual(self.setup_awards(ja, [reduced]).status_code, 409)
+        renamed = {"id": "J_AWD_CHAMP", "counts": {"D2_count": 2}, "labels": ["New first", "New second"]}
+        self.assertEqual(self.setup_awards(ja, [renamed]).status_code, 409)
+        moved = [{"id": "J_AWD_CHAMP", "counts": {"D2_count": 2}, "labels": ["Champions 1st Place", "New second"]}, {"id": "J_AWD_Judges", "counts": {"TournCount": 1}, "labels": ["Champions 2nd Place", "Judges 2"]}]
+        self.assertEqual(self.setup_awards(ja, moved).status_code, 409)
+        self.put(ja, {"team": 202, "field": "AWARD", "value": None})
+        self.assertEqual(self.setup_awards(ja, [reduced]).status_code, 200)
+        self.assertEqual(self.put(ja, {"team": 202, "field": "AWARD", "value": "Champions 2nd Place"}).status_code, 400)
+
+    def test_shared_judges_allocation_counts_repeated_labels(self):
+        ja, _ = self.login("111111")
+        update = {"id": "J_AWD_Judges", "counts": {"TournCount": 2}}
+        self.assertEqual(self.setup_awards(ja, [update]).status_code, 200)
+        self.put(ja, {"team": 101, "field": "AWARD", "value": "Judges 1"}, {"team": 202, "field": "AWARD", "value": "Judges 1"})
+        self.assertEqual(self.setup_awards(ja, [{"id": "J_AWD_Judges", "counts": {"TournCount": 1}}]).status_code, 409)
+
+    def test_single_division_management_and_new_labels(self):
+        config = json.loads(json.dumps(CONFIG))
+        config["INFO"].update(tournament_short_name="Single", using_divisions=False, ojs_files=[{"division": "D2", "filename": "single.xlsm"}])
+        for award in config["AWARDS"]:
+            award["TournCount"] = 1
+            award["ScriptTagNoDiv"] = award["ID"]
+        created = self.admin.post("/api/admin/tournaments", headers=H, json={"config": config, "teams": [TEAMS[1]], "ja_pin": "111111", "judge_pin": "222222"})
+        self.assertEqual(created.status_code, 200)
+        base = '/api/t/' + created.json()["slug"]
+        self.assertEqual(self.admin.post(base + '/teams', headers=H, json={"number": 303, "name": "New", "division": "D1"}).status_code, 400)
+        self.assertEqual(self.admin.post(base + '/teams', headers=H, json={"number": 303, "name": "New", "division": "D2"}).status_code, 200)
+        revision = self.admin.get(base + '/state').json()["meta_rev"]
+        response = self.admin.put(base + '/awards', headers=H, json={"source_meta_rev": revision, "awards": [{"id": "J_AWD_CHAMP", "counts": {"TournCount": 3}, "labels": ["First", "Second", "Third"]}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        state = self.admin.get(base + '/state').json()
+        self.assertEqual(self.app.award_labels(state["tournament"]["config"], 'D2') & {"First", "Second", "Third"}, {"First", "Second", "Third"})
+
+    def publication(self, ja):
+        state = ja.get(f"/api/t/{self.slug}/state").json()
+        return {"html": "<!doctype html><h1>Closing ceremony</h1><p>Welcome!</p>", "name": "ceremony.html",
+                "source_rev": state["rev"], "source_meta_rev": state["meta_rev"], "generation": state["tournament"]["generation"]}
+
+    def test_emcee_waits_and_has_no_scoring_access(self):
+        emcee = self.enable_emcee()
+        self.assertEqual(emcee.get("/api/me").json()["role"], "emcee")
+        base = f"/api/t/{self.slug}"
+        self.assertFalse(emcee.get(base + "/ceremony/status").json()["ready"])
+        waiting = emcee.get(base + "/ceremony")
+        self.assertEqual(waiting.status_code, 409)
+        self.assertIn("Judge Advisor hasn't finished", waiting.json()["detail"])
+        for path in ("/state", "/changes?since=0", "/audit", "/rooms"):
+            self.assertEqual(emcee.get(base + path).status_code, 403, path)
+        self.assertEqual(emcee.get("/api/admin/tournaments").status_code, 403)
+        self.assertEqual(self.put(emcee, {"team": 101, "field": "IP0", "value": 4}).status_code, 403)
+        self.assertEqual(emcee.put(base + "/settings", headers=H, json={"dual_emcee": True}).status_code, 403)
+        ja, _ = self.login("111111")
+        body = self.publication(ja)
+        judge, _ = self.login("222222")
+        for client in (emcee, judge):
+            self.assertEqual(client.put(base + "/ceremony", headers=H, json=body).status_code, 403)
+            self.assertEqual(client.delete(base + "/ceremony", headers=H).status_code, 403)
+        self.assertEqual(judge.get(base + "/ceremony").status_code, 403)
+        self.assertEqual(emcee.get("/api/t/other/ceremony").status_code, 404)
+
+    def test_ceremony_publish_invalidation_and_withdrawal(self):
+        emcee = self.enable_emcee()
+        ja, _ = self.login("111111")
+        base = f"/api/t/{self.slug}/ceremony"
+        body = self.publication(ja)
+        self.assertEqual(ja.put(base, headers=H, json=body).status_code, 200)
+        self.assertEqual(emcee.get(base).json()["html"], body["html"])
+        self.assertTrue(emcee.get(base + "/status").json()["ready"])
+        self.assertTrue(ja.get(f"/api/t/{self.slug}/state").json()["tournament"]["ceremony_finalized"])
+        self.assertEqual(self.put(ja, {"team": 101, "field": "RG1", "value": 201}).status_code, 200)
+        self.assertEqual(emcee.get(base).status_code, 409)
+        self.assertEqual(ja.put(base, headers=H, json=body).status_code, 409)
+        body = self.publication(ja)
+        self.assertEqual(ja.put(base, headers=H, json=body).status_code, 200)
+        self.assertEqual(ja.put(f"/api/t/{self.slug}/teams/101", headers=H, json={"name": "Renamed"}).status_code, 200)
+        self.assertEqual(emcee.get(base).status_code, 409)
+        self.assertEqual(ja.put(base, headers=H, json=body).status_code, 409)
+        self.assertEqual(ja.put(base, headers=H, json=self.publication(ja)).status_code, 200)
+        self.assertEqual(ja.delete(base, headers=H).status_code, 200)
+        self.assertEqual(emcee.get(base).status_code, 409)
+
+    def test_clearing_practice_invalidates_ceremony(self):
+        emcee = self.enable_emcee()
+        ja, _ = self.login("111111")
+        base = f"/api/t/{self.slug}"
+        body = self.publication(ja)
+        self.assertEqual(ja.put(base + "/ceremony", headers=H, json=body).status_code, 200)
+        self.assertEqual(ja.post(base + "/practice/clear", headers=H, json={"confirm": "CLEAR"}).status_code, 200)
+        self.assertEqual(emcee.get(base + "/ceremony").status_code, 409)
+        self.assertEqual(ja.put(base + "/ceremony", headers=H, json=body).status_code, 409)
+
+    def test_emcee_pin_distinct_and_change_revokes_sessions(self):
+        for other in ("111111", "222222"):
+            self.assertEqual(self.admin.put(f"/api/admin/tournaments/{self.slug}/pins", headers=H, json={"emcee_pin": other}).status_code, 400)
+        emcee = self.enable_emcee()
+        self.assertEqual(self.admin.put(f"/api/admin/tournaments/{self.slug}/pins", headers=H, json={"ja_pin": "333333"}).status_code, 400)
+        self.assertEqual(self.admin.put(f"/api/admin/tournaments/{self.slug}/pins", headers=H, json={"emcee_pin": "444444"}).status_code, 200)
+        self.assertEqual(emcee.get("/api/me").status_code, 401)
+        self.assertEqual(self.login("333333")[1].status_code, 401)
+        self.assertEqual(self.login("444444")[1].json()["role"], "emcee")
+
+    def test_new_tournament_emcee_pin_and_cross_tournament_access(self):
+        config = json.loads(json.dumps(CONFIG))
+        config["INFO"]["tournament_short_name"] = "Other"
+        body = {"config": config, "teams": TEAMS, "ja_pin": "111111", "judge_pin": "222222", "emcee_pin": "111111"}
+        self.assertEqual(self.admin.post("/api/admin/tournaments", headers=H, json=body).status_code, 400)
+        body["emcee_pin"] = "333333"
+        created = self.admin.post("/api/admin/tournaments", headers=H, json=body)
+        self.assertEqual(created.status_code, 200)
+        other = created.json()["slug"]
+        emcee = self.client()
+        self.assertEqual(emcee.post("/api/login", json={"slug": other, "pin": "333333"}).json()["role"], "emcee")
+        self.assertEqual(emcee.get(f"/api/t/{self.slug}/ceremony/status").status_code, 403)
 
     def schedule(self, c, entries, replace=False):
         return c.put(f"/api/t/{self.slug}/schedule", headers=H, json={"entries": entries, "replace": replace})

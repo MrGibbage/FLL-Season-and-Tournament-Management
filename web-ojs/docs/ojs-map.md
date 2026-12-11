@@ -162,6 +162,22 @@ These replace the workbook's "Enter Random Scores" and "Clear all scores" macros
 
 ## Working offline
 
+[Maestro management](maestro-management.md) adds teams and updates award allocations
+in the live database, without regenerating or uploading workbooks.
+
+The [emcee PIN and ceremony publication workflow](emcee-access.md) exposes only a
+finalized script, without granting access to tournament inputs or rankings.
+
+Web OJS is installable from Chrome on Android using **Install app / Add to Home screen**.
+The manifest uses a stable app identity and `standalone` display so installed launches
+omit the address bar; the reader can still request fullscreen separately. Installation
+does not bypass sign-in or make a tournament available offline before it has been opened.
+The build caches the manifest and launcher icons along with the app shell. Icons come
+from the existing trophy SVG; regenerate them with
+`node web-ojs/tests/pwa.test.mjs <Chrome executable> --generate-icons`.
+After building, run the same command without `--generate-icons` to verify Chrome's
+installability checks and an offline app launch.
+
 Venue Wi-Fi is unreliable, so a device that has opened a tournament once keeps working
 without a connection:
 

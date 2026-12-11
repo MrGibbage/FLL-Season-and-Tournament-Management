@@ -49,7 +49,7 @@ def build():
     stamp = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(dist.rglob("*")) if p.is_file())).hexdigest()[:10]
     index = dist / "index.html"
     html = index.read_text(encoding="utf-8")
-    stamped = ("style.css", "calc.js", "rubric.js", "sheetpaste.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js")
+    stamped = ("style.css", "calc.js", "rubric.js", "sheetpaste.js", "reader.js", "app.js", "vendor/toast-core.js", "vendor/toast-assets.js", "vendor/fflate.js", "vendor/nunjucks.js")
     for name in stamped:
         if f'"{name}"' not in html:
             raise ValueError(f"index.html no longer loads {name}; update build_web_ojs.py")
@@ -57,7 +57,12 @@ def build():
     index.write_text(html, encoding="utf-8")
 
     # The service worker saves exactly what index.html loads, so the page opens offline.
-    shell = ["./", "brand.svg"] + [f"{name}?v={stamp}" for name in stamped]
+    manifest = json.loads((dist / "manifest.webmanifest").read_text(encoding="utf-8"))
+    pwa_assets = ["manifest.webmanifest"] + [icon["src"] for icon in manifest["icons"]]
+    for name in pwa_assets:
+        if not (dist / name).is_file():
+            raise ValueError(f"Missing PWA asset: {name}")
+    shell = ["./", "brand.svg"] + pwa_assets + [f"{name}?v={stamp}" for name in stamped]
     sw = dist / "sw.js"
     sw.write_text(sw.read_text(encoding="utf-8").replace("'__VERSION__'", json.dumps(stamp)).replace("__SHELL__", json.dumps(shell)), encoding="utf-8")
     print(f"Built {dist} (version {stamp})")

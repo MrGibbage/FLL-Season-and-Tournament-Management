@@ -69,7 +69,7 @@ async function page(contextId) {
         try { if (await this.eval(expression)) return; } catch { /* navigating */ }
         await sleep(100);
       }
-      throw Error('Timed out waiting for ' + what + '; page says: ' + (await this.eval('document.querySelector("main")?.innerText.slice(0, 400)').catch(() => '?')));
+      throw Error('Timed out waiting for ' + what + '; page says: ' + (await this.eval('JSON.stringify({hash:location.hash,text:document.querySelector("main")?.innerText.slice(-700),dialog:document.querySelector("dialog[open]")?.innerText,errors:document.querySelector("#toasts")?.innerText})').catch(() => '?')));
     },
     async go(url) { await rpc('Page.navigate', { url }, s); },
     async files(selector, paths) {
@@ -87,20 +87,66 @@ async function page(contextId) {
 
 const result = { steps: [] };
 const step = (name, data = {}) => { result.steps.push({ name, ...data }); };
+async function checkReveal(page, id) {
+  const ok = await page.eval(`(()=>{
+    const input=document.getElementById(${JSON.stringify(id)});
+    const b=input.closest('.secret-field').querySelector('[data-secret-toggle]');
+    if(input.type!=='password'||b.type!=='button')return false;
+    input.value='test-pin'; input.setSelectionRange(2,5); b.click();
+    if(input.type!=='text'||input.value!=='test-pin'||input.selectionStart!==2||input.selectionEnd!==5||b.getAttribute('aria-pressed')!=='true')return false;
+    b.click(); const ok=input.type==='password'&&input.value==='test-pin'&&b.getAttribute('aria-pressed')==='false';
+    input.value=''; return ok;
+  })()`);
+  if (!ok) throw Error('Reveal control failed: ' + id);
+}
 try {
   await rpc('Browser.getVersion');
   const ja = await page();
   await ja.go(base + '/#/admin');
   await ja.waitFor('!!document.querySelector("#pw")', 'admin sign-in');
+  await checkReveal(ja, 'pw');
   await ja.eval(`document.querySelector('#pw').value=${JSON.stringify(adminPassword)};document.querySelector('#login').requestSubmit();true`);
-  await ja.waitFor('!!document.querySelector("#import")', 'admin page');
+  await ja.waitFor('!!document.querySelector("#admin-navigation")', 'admin page');
+  await ja.size(390, 844, true);
+  if (await ja.eval('getComputedStyle(document.querySelector("#admin-links")).display') !== 'none') throw Error('Admin phone navigation is not collapsed');
+  await ja.eval(`document.querySelector('[data-admin-nav-toggle]').click();true`);
+  if (await ja.eval('document.querySelector("[data-admin-nav-toggle]").getAttribute("aria-expanded")') !== 'true') throw Error('Admin menu did not open');
+  await ja.eval(`document.querySelector('#admin-links a[href="#/admin/import"]').click();true`);
+  await ja.waitFor('!!document.querySelector("#import")', 'import navigation');
+  if (await ja.eval('document.querySelector("[data-admin-nav-toggle]").getAttribute("aria-expanded")') !== 'false') throw Error('Admin menu did not close after navigation');
+  await ja.shot('admin-import-phone');
+  await ja.size(1440, 1000);
   step('admin signed in');
+  for (const id of ['ja', 'judge', 'emcee']) await checkReveal(ja, id);
   await ja.files('#files', files);
-  await ja.eval(`document.querySelector('#ja').value='111111';document.querySelector('#judge').value='222222';document.querySelector('#scores').checked=true;document.querySelector('#import').requestSubmit();true`);
+  await ja.eval(`document.querySelector('#ja').value='111111';document.querySelector('#judge').value='222222';document.querySelector('#emcee').value='333333';document.querySelector('#scores').checked=true;document.querySelector('#import').requestSubmit();true`);
   await ja.waitFor('location.hash.startsWith("#/t/") && !!document.querySelector("table.grid")', 'results after import');
   const slug = await ja.eval('decodeURIComponent(location.hash.split("/")[2])');
   step('imported', { slug, notice: await ja.eval('document.querySelector(".notice")?.innerText'), rows: await ja.eval('document.querySelectorAll("table.grid tbody tr").length') });
   await ja.shot('results');
+  await ja.go(base + '/#/admin');
+  await ja.waitFor('!!document.querySelector(".admin-tournaments")', 'admin PIN controls');
+  await ja.size(390, 844, true);
+  if (!await ja.eval('document.documentElement.scrollWidth<=innerWidth')) throw Error('Admin tournament list overflows phone width');
+  await ja.eval(`document.querySelector('[data-act=pins][data-slug="${slug}"]').closest('details').open=true;true`);
+  await ja.shot('admin-tournaments-phone');
+  await ja.eval(`document.querySelector('[data-act=pins][data-slug="${slug}"]').click();true`);
+  await ja.waitFor('document.querySelector("#pin-dialog")?.open', 'PIN dialog');
+  for (const id of ['new-ja-pin', 'new-judge-pin', 'new-emcee-pin']) await checkReveal(ja, id);
+  await ja.size(390, 844, true);
+  const fits = await ja.eval(`(()=>{const r=document.querySelector('#pin-dialog').getBoundingClientRect();return r.width<=innerWidth&&r.height<=innerHeight;})()`);
+  if (!fits) throw Error('PIN dialog does not fit phone screen');
+  await ja.shot('pin-controls-phone');
+  await ja.size(1440, 1000);
+  await ja.eval(`document.querySelector('#new-emcee-pin').value='333333';document.querySelector('#pin-dialog form').requestSubmit();true`);
+  await ja.waitFor('!document.querySelector("#pin-dialog")', 'PINs saved');
+  await ja.eval(`document.querySelector('[data-act=pins][data-slug="${slug}"]').closest('details').open=true;true`);
+  await ja.eval(`document.querySelector('[data-act=pins][data-slug="${slug}"]').click();true`);
+  if (!await ja.eval(`[...document.querySelectorAll('#pin-dialog input')].every(e=>e.value===''&&e.type==='password')`)) throw Error('PIN dialog kept revealed values');
+  await ja.eval(`document.querySelector('[data-pin-cancel]').click();true`);
+  await ja.go(`${base}/#/t/${slug}/results`);
+  await ja.waitFor('!!document.querySelector("table.grid")', 'results after PIN controls');
+  step('PIN reveal controls', { adminPassword: true, importPins: true, changePins: true, phoneDialog: fits });
   step('results width', { overflow: await ja.eval(`(()=>{const w=document.querySelector('.grid-wrap');return w.scrollWidth-w.clientWidth;})()`) });
 
   // Notes: the icon opens a dialog, a multiline note saves and fills the icon, Ctrl+Enter saves, Cancel changes nothing.
@@ -153,6 +199,29 @@ try {
     await sleep(800);
   }
   await ja.shot('ceremony');
+  await ja.eval(`document.querySelector('[data-leave]')?.click()`);
+  await sleep(150);
+  if (await ja.eval('!!document.querySelector("[data-finalize-ceremony]")')) {
+    const { browserContextId } = await rpc('Target.createBrowserContext');
+    const emcee = await page(browserContextId);
+    await emcee.go(base + '/');
+    await emcee.waitFor('!!document.querySelector("#login")', 'emcee login');
+    await checkReveal(emcee, 'pin');
+    await emcee.eval(`fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({slug:${JSON.stringify(slug)},pin:'333333'})}).then(r=>{if(!r.ok)throw Error('Emcee login failed');return true})`);
+    await emcee.go(`${base}/#/t/${slug}/results`); // Even a scoring URL must open only the ceremony.
+    await emcee.waitFor('document.querySelector("main").textContent.includes("hasn")', 'emcee waiting');
+    if (await emcee.eval('!!document.querySelector(".tabs")')) throw Error('Emcee received tournament navigation');
+    await ja.eval(`document.querySelector('[data-finalize-ceremony]').click();true`);
+    await emcee.waitFor('!!document.querySelector(".reader-text")', 'finalized ceremony reader');
+    const denied = await emcee.eval(`fetch('/api/t/${slug}/state').then(r=>r.status)`);
+    if (denied !== 403) throw Error('Emcee can access scoring state');
+    await emcee.shot('emcee-reader');
+    await ja.waitFor('!!document.querySelector("[data-withdraw-ceremony]")', 'published status');
+    await ja.eval(`document.querySelector('[data-withdraw-ceremony]').click();true`);
+    await emcee.waitFor('!document.querySelector(".script-reader") && document.querySelector("main").textContent.includes("hasn")', 'withdrawn ceremony');
+    step('emcee access', { finalizedReader: true, scoringDenied: denied, withdrawn: true });
+    await rpc('Target.disposeBrowserContext', { browserContextId });
+  }
   await ja.go(`${base}/#/t/${slug}/activity`);
   await ja.waitFor('!!document.querySelector("#activity table")', 'activity');
   await ja.shot('activity');
@@ -260,7 +329,9 @@ try {
   const escaped = await ja.eval(`(()=>{const el=document.querySelector('#rename-${renamed}');el.focus();el.value='Oops';el.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return el.value;})()`);
   await ja.go(`${base}/#/t/${slug}/ceremony`);
   await ja.waitFor('!!document.querySelector("[data-refresh]")', 'ceremony after rename');
-  const inCeremony = await ja.eval(`(()=>{const y=document.querySelector('#yes');if(y)y.value='YES';const b=document.querySelector('button[data-out=script]');if(!b)return 'no ceremony';b.click();return new Promise(r=>setTimeout(()=>r(document.querySelector('#preview').srcdoc.includes('Renamed Robots')),300));})()`);
+  const inCeremony = await ja.eval(`(()=>{const y=document.querySelector('#yes');if(y)y.value='YES';const b=document.querySelector('button[data-out=script]');if(!b)return 'no ceremony';b.click();return new Promise(r=>setTimeout(()=>r(document.querySelector('.reader-text').textContent.includes('Renamed Robots')),300));})()`);
+  await ja.eval(`document.querySelector('[data-leave]')?.click()`);
+  await sleep(150);
   step('rename team', { team: renamed, serverName, afterEscape: escaped, inCeremony });
   await ja.go(`${base}/#/t/${slug}/teams`);
   await ja.waitFor('!!document.querySelector("input[data-rename]")', 'teams tab again');
@@ -301,7 +372,7 @@ try {
 
   // A tournament with no scores at all: the ceremony report must stay short.
   if (process.env.OJS_EMPTY_FILES) {
-    await ja.go(base + '/#/admin');
+    await ja.go(base + '/#/admin/import');
     await ja.waitFor('!!document.querySelector("#import")', 'admin page again');
     await ja.files('#files', process.env.OJS_EMPTY_FILES.split('|'));
     await ja.eval(`document.querySelector('#ja').value='333333';document.querySelector('#judge').value='444444';document.querySelector('#scores').checked=false;document.querySelector('#import').requestSubmit();true`);
@@ -331,9 +402,83 @@ try {
     step('practice cleared', cleared);
     await ja.shot('practice-cleared');
   }
+  // Maestro edits preserve input cells and reach a second, already-open OJS client.
+  await ja.go(`${base}/#/t/${slug}/maestro`);
+  await ja.waitFor('!!document.querySelector("#award-setup")', 'Maestro setup');
+  const originalSetup = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>({cells:JSON.stringify(s.cells),champ:s.tournament.config.AWARDS.find(a=>a.ID==='J_AWD_CHAMP')}))`);
+  const count = (originalSetup.champ.D1_count || 0) + 1;
+  const labels = [...originalSetup.champ.Labels];
+  while (labels.length < count) labels.push('Champions test place ' + (labels.length + 1));
+  const label = labels[count - 1];
+  const watcher = await page();
+  await watcher.go(`${base}/#/t/${slug}/results`);
+  await watcher.waitFor('!!document.querySelector("table.grid")', 'watcher results');
+  await ja.size(390, 844, true);
+  await ja.eval(`(()=>{const c=document.querySelector('[data-award-id="J_AWD_CHAMP"]');c.open=true;c.querySelector('[data-award-count="D1_count"]').value=${count};c.querySelector('[data-award-labels]').value=${JSON.stringify(labels.join('\n'))};c.querySelector('input').dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+  await sleep(3300);
+  if (await ja.eval('Number(document.querySelector("[data-award-count=D1_count]").value)') !== count) throw Error('Sync erased unsaved allocations');
+  await ja.shot('maestro-phone');
+  await ja.eval(`document.querySelector('#award-setup').requestSubmit();true`);
+  await watcher.waitFor(`[...document.querySelectorAll('select[data-field=AWARD] option')].some(o=>o.value===${JSON.stringify(label)})`, 'updated award dropdown on another client');
+  await ja.waitFor('!!document.querySelector("#award-setup button[type=submit]:not(:disabled)")', 'allocation saved');
+  const afterSetup = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>JSON.stringify(s.cells))`);
+  if (afterSetup !== originalSetup.cells) throw Error('Allocation update changed existing input cells');
+  await ja.go(`${base}/#/t/${slug}/teams`);
+  await ja.waitFor('!!document.querySelector("[data-add-team]")', 'team management');
+  await ja.eval(`document.querySelector('[data-add-team]').click();true`);
+  await ja.waitFor('document.querySelector("#add-team-dialog")?.open', 'add team dialog');
+  await ja.eval(`document.querySelector('#add-number').value='999991';document.querySelector('#add-name').value='New live team';document.querySelector('#add-division').value='D1';true`);
+  await ja.shot('add-team-phone');
+  await ja.eval(`document.querySelector('#add-team-dialog form').requestSubmit();true`);
+  await ja.waitFor('!document.querySelector("#add-team-dialog") && !!document.querySelector("#rename-999991")', 'new team added');
+  await watcher.waitFor('document.querySelector(".grid tbody").textContent.includes("999991")', 'new team on another client');
+  const afterTeam = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>({cells:JSON.stringify(s.cells),newCells:Object.keys(s.cells).filter(k=>k.startsWith('999991|'))}))`);
+  if (afterTeam.cells !== originalSetup.cells || afterTeam.newCells.length) throw Error('Team addition changed scores or prefilled the new team');
+  step('Maestro live management', { count, connectedDropdown: true, connectedRoster: true, existingInputsPreserved: true, newTeamScoresBlank: true });
+  // A blank team can be deleted from a scored event. Old offline edits cannot cross entry versions.
+  net?.close();
+  net = await proxy(base);
+  const { browserContextId: deletionContext } = await rpc('Target.createBrowserContext');
+  const paused = await page(deletionContext);
+  await paused.go(net.url + '/#/admin');
+  await paused.waitFor('!!document.querySelector("#pw")', 'offline deletion client login');
+  await paused.eval(`document.querySelector('#pw').value=${JSON.stringify(adminPassword)};document.querySelector('#login').requestSubmit();true`);
+  await paused.waitFor('!!document.querySelector("#admin-navigation")', 'offline deletion admin');
+  await paused.go(`${net.url}/#/t/${slug}/robot`);
+  await paused.waitFor(`!!document.querySelector('input[data-key="999991|RG1"]')`, 'offline deletion roster');
+  const unaffected = await paused.eval(`(()=>{const e=[...document.querySelectorAll('input[data-field=RG1]')].find(e=>!e.dataset.key.startsWith('999991|'));return {key:e.dataset.key,value:Number(e.value)===529?528:529}})()`);
+  await net.down();
+  await paused.eval(`(()=>{const e=document.querySelector('[data-key="${unaffected.key}"]');e.value=${unaffected.value};e.dispatchEvent(new Event('change',{bubbles:true}));const n=document.querySelector('[data-key="999991|RG1"]');n.value='123';n.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+  await paused.waitFor('document.querySelector("#sync").textContent.startsWith("Offline: 2 changes")', 'two offline edits queued');
+  await ja.eval(`document.querySelector('[data-delete-team="999991"]').click();true`);
+  await ja.waitFor('document.querySelector("#delete-team-dialog")?.open', 'delete blank team dialog');
+  if (await ja.eval('document.querySelector("#delete-team-dialog form").checkValidity()')) throw Error('Deletion accepted missing confirmation');
+  await ja.eval(`document.querySelector('#delete-team-confirm').value='999991';true`);
+  await ja.shot('delete-team-phone');
+  await ja.eval(`document.querySelector('#delete-team-dialog form').requestSubmit();true`);
+  await ja.waitFor('!document.querySelector("#delete-team-dialog") && !document.querySelector("#rename-999991")', 'blank team deleted');
+  await watcher.waitFor('!document.querySelector(".grid tbody").textContent.includes("999991")', 'deleted roster on second client');
+  await ja.eval(`document.querySelector('[data-add-team]').click();document.querySelector('#add-number').value='999991';document.querySelector('#add-name').value='Replacement entry';document.querySelector('#add-division').value='D1';document.querySelector('#add-team-dialog form').requestSubmit();true`);
+  await ja.waitFor('!document.querySelector("#add-team-dialog") && !!document.querySelector("#rename-999991")', 'same number re-added');
+  await net.up();
+  await paused.eval('window.dispatchEvent(new Event("online"));true');
+  await paused.waitFor('document.querySelector("#sync").textContent.startsWith("All changes saved")', 'offline queue reconciled');
+  const reconciled = await ja.eval(`fetch('/api/t/${slug}/state').then(r=>r.json()).then(s=>({oldEdit:s.cells['999991|RG1'],otherEdit:s.cells[${JSON.stringify(unaffected.key)}],version:s.teams.find(t=>t.number===999991).entry_version}))`);
+  if (reconciled.oldEdit !== undefined || reconciled.otherEdit !== unaffected.value || reconciled.version !== 2) throw Error('Offline deletion reconciliation failed: ' + JSON.stringify(reconciled));
+  // Another device enters zero after the confirmation opens: the server must still block deletion.
+  await ja.eval(`document.querySelector('[data-delete-team="999991"]').click();true`);
+  await ja.waitFor('document.querySelector("#delete-team-dialog")?.open', 'race confirmation');
+  await watcher.eval(`fetch('/api/t/${slug}/cells',{method:'PUT',headers:{'content-type':'application/json','x-ojs':'1'},body:JSON.stringify({changes:[{team:999991,field:'RG1',value:0,entry_version:2}]})}).then(r=>{if(!r.ok)throw Error('Zero score failed');return true})`);
+  await ja.eval(`document.querySelector('#delete-team-confirm').value='999991';document.querySelector('#delete-team-dialog form').requestSubmit();true`);
+  await ja.waitFor('document.querySelector("[data-delete-error]")?.textContent.includes("entered data")', 'server blocks concurrent score');
+  await ja.eval(`document.querySelector('[data-delete-cancel]').click();true`);
+  await ja.waitFor(`document.querySelector('[data-delete-team="999991"]')?.disabled`, 'zero score disables deletion');
+  step('Safe team deletion', { scoredTournament: true, connectedRoster: true, oldOfflineEditDiscarded: true, unrelatedOfflineEditSaved: true, readdedVersion: reconciled.version, concurrentZeroScoreBlocked: true });
+  await rpc('Target.disposeBrowserContext', { browserContextId: deletionContext });
   result.ok = true;
 } catch (e) {
   result.ok = false; result.error = e.stack || String(e);
+  process.exitCode = 1;
 } finally {
   await writeFile(`${out}/results.json`, JSON.stringify(result, null, 2));
   net?.close();
