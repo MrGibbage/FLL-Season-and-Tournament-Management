@@ -9,6 +9,7 @@ const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 // Load the actual Live controller without starting browser routing or polling.
 const liveSource = source.slice(source.indexOf('  class Live {'), source.indexOf('  // Ceremony buttons'));
 const Live = vm.runInNewContext(liveSource + '\nLive', {
+  esc: value => String(value ?? ''),
   SheetPaste: require('../web/sheetpaste.js'),
   main: { querySelector: () => ({ focus() {} }) },
 });
@@ -49,4 +50,20 @@ test('every schedule heading sorts and toggles independently of rankings', () =>
     assert.deepEqual(live.sort, { key: 'champRank', dir: -1 });
     assert.deepEqual(numbers(live), descending, key + ' descending');
   }
+});
+
+test('active heading renders an SVG triangle for each direction', () => {
+  const live = controller();
+  live.state.teams = [];
+  live.roomTeams = () => [];
+  live.divisionList = ['D1', 'D2'];
+  const ascending = live.tab_rooms();
+  assert.match(ascending, /aria-sort="ascending"/);
+  assert.match(ascending, /data-schedule-sort="slot">Time<svg[^>]*aria-hidden="true"[^>]*><path[^>]*d="M5 1 9 9H1Z"/);
+  assert.equal((ascending.match(/class="sort-indicator"/g) || []).length, 1);
+  tap(live, 'slot');
+  const descending = live.tab_rooms();
+  assert.match(descending, /aria-sort="descending"/);
+  assert.match(descending, /d="M1 1H9L5 9Z"/);
+  assert.doesNotMatch(descending, /Time \?/);
 });

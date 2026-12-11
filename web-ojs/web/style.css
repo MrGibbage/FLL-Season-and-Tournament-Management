@@ -228,3 +228,5 @@ table.plain.sample th, table.plain.sample td { padding: .3rem .9rem; }
 
 .grid th button.schedule-sort { background: transparent; color: inherit; border: 0; border-radius: 0; padding: .5rem; min-height: 44px; width: 100%; font: inherit; font-weight: inherit; text-align: inherit; cursor: pointer; }
 .grid th button.schedule-sort:hover { color: var(--accent); }
+
+.schedule-sort .sort-indicator { display: inline-block; margin-left: .35em; vertical-align: middle; }

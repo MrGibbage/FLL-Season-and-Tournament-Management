@@ -1051,7 +1051,7 @@
       const teams = this.scheduleTeams();
       const heading = (key, label, cls = '') => {
         const active = this.scheduleSort.key === key, ascending = this.scheduleSort.dir > 0;
-        return `<th scope="col" class="${cls}" aria-sort="${active ? (ascending ? 'ascending' : 'descending') : 'none'}"><button type="button" class="schedule-sort" data-schedule-sort="${key}">${label}${active ? (ascending ? ' ?' : ' ?') : ''}</button></th>`;
+        return `<th scope="col" class="${cls}" aria-sort="${active ? (ascending ? 'ascending' : 'descending') : 'none'}"><button type="button" class="schedule-sort" data-schedule-sort="${key}">${label}${active ? `<svg class="sort-indicator" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path fill="currentColor" d="${ascending ? 'M5 1 9 9H1Z' : 'M1 1H9L5 9Z'}"/></svg>` : ''}</button></th>`;
       };
       const rooms = new Map();
       for (const t of this.roomTeams(null)) if (t.room) (rooms.get(t.room) || rooms.set(t.room, []).get(t.room)).push(t);
